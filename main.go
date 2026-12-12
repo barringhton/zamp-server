@@ -1805,9 +1805,9 @@ func (s *server) onEvent(p *player, payload []byte) {
 		if !allow {
 			return
 		}
-		limit := 10
+		limit := 28
 		if highPrio {
-			limit = 16
+			limit = 40
 		}
 		w := wbuf{}
 		w.u16(p.ID)
