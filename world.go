@@ -5,6 +5,7 @@ import "encoding/binary"
 // An entity lives in exactly one game (its owner). Everyone else streams a
 // copy. The server keeps the newest state blob and decides who sees what.
 type entity struct {
+	threat  squadThreat
 	ID      uint32
 	Owner   uint16
 	Key     uint32 // owner-local key
@@ -27,6 +28,8 @@ type entity struct {
 	// disappears.
 	Anchor uint32
 	Twins  map[uint16]uint32 // player id -> that game's key for its twin
+	// Non-nil only until the new zombie owner confirms its local handle.
+	adoptionTried map[uint16]bool
 }
 
 func (e *entity) isPlayer() bool { return e.ID < firstWorldID }
@@ -181,6 +184,7 @@ func (w *world) owned(owner uint16) []uint32 {
 }
 
 func (w *world) transfer(e *entity, owner uint16, key uint32) {
+	e.adoptionTried = nil
 	if w.byKey[ownerKey(e.Owner, e.Key)] == e.ID {
 		delete(w.byKey, ownerKey(e.Owner, e.Key))
 	}

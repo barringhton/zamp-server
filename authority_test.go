@@ -88,11 +88,14 @@ func TestServerAuthoritySubsystems(t *testing.T) {
 	if s.auth.allowExplosion(51, 51, s.now+100) {
 		t.Fatalf("duplicate explosion within 4m/250ms should be deduped")
 	}
-	ok1, prio1 := s.auth.allowSound3D("AUDIO\\SOUNDS\\infected_sounds\\TANK_sounds\\TANK_YELL1.wav", 10, 10, s.now)
+	ok1, prio1 := s.auth.allowSound3D("AUDIO\\SOUNDS\\infected_sounds\\TANK_sounds\\TANK_YELL1.wav", 10, 10, s.now, 0)
 	if !ok1 || !prio1 {
 		t.Fatalf("expected tank sound to be allowed and high priority: ok=%v prio=%v", ok1, prio1)
 	}
-	ok2, _ := s.auth.allowSound3D("AUDIO\\SOUNDS\\infected_sounds\\TANK_sounds\\TANK_YELL1.wav", 11, 11, s.now+100)
+	ok2, _ := s.auth.allowSound3D("AUDIO\\SOUNDS\\infected_sounds\\TANK_sounds\\TANK_YELL1.wav", 11, 11, s.now+100, 0)
+	if ok, _ := s.auth.allowSound3D("AUDIO\\SOUNDS\\infected_sounds\\TANK_sounds\\TANK_YELL1.wav", 11, 11, s.now+100, 1); !ok {
+		t.Fatal("audio in another interior suppressed")
+	}
 	if ok2 {
 		t.Fatalf("expected duplicate 3D sound within 6m/400ms to be deduped")
 	}

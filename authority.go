@@ -103,13 +103,13 @@ func (a *authState) allowExplosion(x, y float32, now int64) bool {
 
 // allowSound3D deduplicates identical 3D audio streams within 6 m / 400 ms and
 // returns whether this sound is high-priority (special infected / boss).
-func (a *authState) allowSound3D(path string, x, y float32, now int64) (ok bool, highPrio bool) {
+func (a *authState) allowSound3D(path string, x, y float32, now int64, area byte) (ok bool, highPrio bool) {
 	low := strings.ToLower(path)
 	highPrio = strings.Contains(low, "tank") || strings.Contains(low, "hunter") ||
 		strings.Contains(low, "witch") || strings.Contains(low, "charger")
 	gx := int(math.Floor(float64(x) / 6.0))
 	gy := int(math.Floor(float64(y) / 6.0))
-	key := fmt.Sprintf("%s@%d,%d", low, gx, gy)
+	key := fmt.Sprintf("%d:%s@%d,%d", area, low, gx, gy)
 	if prev, exists := a.recentSound3D[key]; exists && now-prev < 400 {
 		return false, highPrio
 	}
@@ -118,7 +118,178 @@ func (a *authState) allowSound3D(path string, x, y float32, now int64) (ok bool,
 }
 
 func isWaveMode(mode string) bool {
-	return mode == "hold" || mode == "crazy" || mode == "versus"
+	base, _, _ := strings.Cut(mode, "_")
+	return base == "hold" || base == "crazy" || base == "versus"
+}
+
+// Far ambience must not consume the entire budget before a nearby attack.
+func (p *player) allowAudio(now int64, d2 float32, boss bool) bool {
+	if !(d2 <= 75*75) {
+		return false
+	}
+	if boss {
+		return p.rxBoss.allow(now, 16)
+	}
+	if d2 <= 30*30 && p.rxNear.allow(now, 16) {
+		return true
+	}
+	return p.rxSound3D.allow(now, 24)
+}
+
+func (s *server) pedLoad() map[uint16]int {
+	load := make(map[uint16]int)
+	for _, e := range s.world.ents {
+		if e.Kind == kindPed && !e.isPlayer() {
+			load[e.Owner]++
+		}
+	}
+	return load
+}
+
+const independentSurvivor = 2
+
+// Match the client's five-second damage window and one-minute retaliation.
+// A former squadmate retains its own conflict, not the new peer's enemies.
+type squadThreat struct {
+	id          uint16
+	damage      int
+	last, until int64
+}
+
+func (s *server) recordSquadHit(owner, attacker *player, damage uint16) {
+	if damage == 0 || owner.Dead || attacker.Dead || (owner.Group != 0 && owner.Group == attacker.Group) ||
+		!strings.HasPrefix(s.mode, "survival") {
+		return
+	}
+	if owner.squadThreats == nil {
+		owner.squadThreats = make(map[uint16]squadThreat)
+	}
+	t := owner.squadThreats[attacker.ID]
+	if s.now-t.last > 5000 {
+		t.damage = 0
+	}
+	t.id, t.last = attacker.ID, s.now
+	t.damage += int(damage)
+	if t.damage >= 450 || t.until > s.now {
+		t.until = s.now + 60000
+	}
+	owner.squadThreats[t.id] = t
+}
+
+func (s *server) forgetThreat(id uint16) {
+	for _, p := range s.players {
+		delete(p.squadThreats, id)
+	}
+	for _, e := range s.world.ents {
+		if e.threat.id == id {
+			e.threat = squadThreat{}
+		}
+	}
+}
+
+func (s *server) saveSquadThreats(p *player) {
+	if len(p.squadThreats) == 0 {
+		return
+	}
+	for _, id := range s.world.owned(p.ID) {
+		e := s.world.ents[id]
+		if e == nil || !e.squadMember() {
+			continue
+		}
+		best := float32(70 * 70)
+		for _, t := range p.squadThreats {
+			q := s.byID[t.id]
+			if t.until <= s.now || q == nil || q.Dead || q.AFK || q.Paused || q.SpecTarget != 0 ||
+				!q.Ready || (p.Group != 0 && p.Group == q.Group) || q.Area != p.Area {
+				continue
+			}
+			if d := dist2(e.X, e.Y, q.X, q.Y); d < best {
+				best, e.threat = d, t
+			}
+		}
+	}
+	p.squadThreats = nil
+}
+
+func (e *entity) squadMember() bool {
+	return e.Kind == kindPed && len(e.Spawn) > 0 && e.Spawn[0] == pedSquad &&
+		(len(e.Spawn) < 6 || e.Spawn[5] != independentSurvivor)
+}
+
+func (s *server) adoptZombie(e *entity, load map[uint16]int) bool {
+	mode, _, _ := strings.Cut(s.mode, "_")
+	if mode != "survival" && mode != "escape" && mode != "crazy" && mode != "hold" {
+		return false
+	}
+	if e.Kind != kindPed || e.Car != 0 || len(e.Twins) != 0 || len(e.Spawn) < 5 ||
+		e.Spawn[1] != 0 || e.Spawn[4] > 4 {
+		return false
+	}
+	pt := e.Spawn[0]
+	if pt != pedZombie {
+		// Never infer allegiance from ped type alone (camp guards and
+		// story actors share types with active enemies).
+		if len(e.Spawn) < 6 || e.Spawn[4] != 0 || (e.Spawn[5] != 1 && !(pt == pedSquad && e.Spawn[5] == independentSurvivor)) ||
+			(pt != pedSquad && pt != 25 && pt != 27 && pt != 28 && pt != 29) {
+			return false
+		}
+		if p := s.byID[e.Owner]; p != nil && !p.Dead && e.adoptionTried == nil {
+			return false
+		}
+	}
+	var slot byte
+	if sp := e.Spawn[4]; sp != 0 {
+		// Never run two original scripts for one actor on an AFK handoff.
+		if p := s.byID[e.Owner]; p != nil && !p.Dead && e.adoptionTried == nil {
+			return false
+		}
+		slot = 1 << (sp - 1)
+	}
+	hp, _, ok := pedHealth(e.State)
+	if !ok || hp == 0 || len(e.State) <= pedStateMin {
+		return false
+	}
+	var best *player
+	var score float32
+	for _, q := range s.players {
+		if pt != pedZombie && !q.humanAI {
+			continue
+		}
+		if q.ID == e.Owner || e.adoptionTried[q.ID] || !q.canAdopt || q.specialSlots&slot != slot || !q.Ready || q.Dead || q.AFK || q.Paused ||
+			q.SpecTarget != 0 || !q.stream[e.ID] || q.Area != e.State[len(e.State)-1] ||
+			s.now-q.LastSync > 2000 || load[q.ID] >= maxStreamPeds {
+			continue
+		}
+		d := dist2(q.X, q.Y, e.X, e.Y)
+		if d > 50*50 || math.Abs(float64(q.Z-e.Z)) > 10 {
+			continue
+		}
+		cost := d + float32(load[q.ID]*32+q.Ping)
+		if best == nil || cost < score || (cost == score && q.ID < best.ID) {
+			best, score = q, cost
+		}
+	}
+	if best == nil {
+		return false
+	}
+	load[best.ID]++
+	if pt == pedSquad {
+		// Late stream-ins must see the same role as existing observers.
+		e.Spawn = append([]byte(nil), e.Spawn...)
+		e.Spawn[5] = independentSurvivor
+	}
+	best.specialSlots &^= slot
+	// SCM-created zombies carry the mission flag too, but without a twin
+	// there is no original script handle to restore on the new owner.
+	e.Anchor = 0
+	tried := e.adoptionTried
+	if tried == nil {
+		tried = make(map[uint16]bool)
+	}
+	tried[e.Owner] = true
+	s.transferOwner(e, best, 0x7F000000|e.ID, true)
+	e.adoptionTried = tried
+	return true
 }
 
 // allowWaveSpawn prevents multi-player wave doubling by capping excess NON-HOST
@@ -183,10 +354,10 @@ func clampWeatherForMap(mapName string, id int) uint16 {
 }
 
 // authTick runs periodic server-authoritative maintenance:
-//  - weather rotation (map-safe)
-//  - proactive AFK vehicle handoff
-//  - periodic dirty world/inventory persistence
-//  - dedup table GC
+//   - weather rotation (map-safe)
+//   - proactive AFK vehicle handoff
+//   - periodic dirty world/inventory persistence
+//   - dedup table GC
 func (s *server) authTick() {
 	s.auth.gc(s.now)
 	if s.now >= s.auth.nextWeatherAt {

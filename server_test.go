@@ -162,8 +162,13 @@ type bot struct {
 
 func dialBot(t *testing.T, s *server, nick string) *bot {
 	t.Helper()
+	return dialBotFrom(t, s, nick, nil)
+}
+
+func dialBotFrom(t *testing.T, s *server, nick string, local *net.UDPAddr) *bot {
+	t.Helper()
 	raddr, _ := net.ResolveUDPAddr("udp4", s.conn.LocalAddr().String())
-	c, err := net.DialUDP("udp4", nil, raddr)
+	c, err := net.DialUDP("udp4", local, raddr)
 	if err != nil {
 		t.Fatal(err)
 	}

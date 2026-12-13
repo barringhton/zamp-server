@@ -17,6 +17,7 @@ import (
 )
 
 const protoVersion = 3
+const serverVersion = "v1.0.3"
 
 type modeDef struct {
 	Map        string `json:"map"`
@@ -86,14 +87,14 @@ func clampInt(v, lo, hi int) int {
 }
 
 type player struct {
-	ID     uint16
-	Nick   string
-	Lang   string
-	Addr   *net.UDPAddr
-	Key    string
-	S      *session
-	Heard  int64
-	Color  uint32
+	ID         uint16
+	Nick       string
+	Lang       string
+	Addr       *net.UDPAddr
+	Key        string
+	S          *session
+	Heard      int64
+	Color      uint32
 	Rcon       bool
 	RconFails  int
 	RconFailAt int64
@@ -105,20 +106,20 @@ type player struct {
 	SpecRetA   byte
 	SpecSaved  bool
 	Ready      bool
-	X, Y   float32
-	Z      float32
-	HP     uint16
-	Armour byte
-	Car      uint32
-	Seat     byte
-	Area     byte
-	Dead     bool
-	AFK      bool
-	AFKSince int64
-	Paused   bool
-	Idle     bool
-	LastSync int64
-	Ping     int
+	X, Y       float32
+	Z          float32
+	HP         uint16
+	Armour     byte
+	Car        uint32
+	Seat       byte
+	Area       byte
+	Dead       bool
+	AFK        bool
+	AFKSince   int64
+	Paused     bool
+	Idle       bool
+	LastSync   int64
+	Ping       int
 	// The player's line in Zombie Andreas's squad list, as its own game
 	// computes it (STATUS): percent and colour tier 0..3, plus their NPC squad.
 	HudPct  uint16
@@ -147,6 +148,11 @@ type player struct {
 	rxNpcShot        rateBucket
 	rxExpl           rateBucket
 	rxSound3D        rateBucket
+	rxBoss, rxNear   rateBucket
+	canAdopt         bool
+	specialSlots     byte
+	humanAI          bool
+	squadThreats     map[uint16]squadThreat
 }
 
 type server struct {
@@ -424,6 +430,11 @@ func (s *server) dispatch(p *player, seq uint16, typ byte, payload []byte) {
 		if flags, ok := r.u8(); ok {
 			p.Paused = flags&1 != 0
 			p.Idle = flags&2 != 0
+			p.canAdopt = flags&4 != 0
+			p.specialSlots = (flags >> 3) & 15
+			// Previous lab clients sent 0..7 free slots and auto-recruited.
+			capability, _ := r.u8()
+			p.humanAI = capability == 0x80
 		}
 		w := wbuf{}
 		w.u32(t)
@@ -742,6 +753,7 @@ func (s *server) setAFK(p *player, afk bool) {
 	// nothing freezes around an Alt-Tabbed / AFK player. Keep the player's own squadmates
 	// (pedSquad = 26) bound to their owner's PLAYER_GROUP so they never turn hostile or
 	// shoot teammates when handed off.
+	load := s.pedLoad()
 	for _, id := range s.world.owned(p.ID) {
 		e := s.world.ents[id]
 		if e == nil || e.isPlayer() {
@@ -750,7 +762,12 @@ func (s *server) setAFK(p *player, afk bool) {
 		if e.Kind == kindPed && len(e.Spawn) >= 1 && e.Spawn[0] == pedSquad {
 			continue
 		}
-		s.handOff(e)
+		if e.Kind == kindPed && len(e.Spawn) >= 5 && e.Spawn[4] != 0 {
+			continue // Pausing does not end the original special's SCM thread.
+		}
+		if !s.adoptZombie(e, load) {
+			s.handOff(e)
+		}
 	}
 	// Migrate match host away from an AFK player, preferring an alive active player.
 	if s.host == p.ID {
@@ -1046,6 +1063,7 @@ func (s *server) onSync(p *player, seq uint16, payload []byte) {
 }
 
 func (s *server) onDel(p *player, payload []byte) {
+	var load map[uint16]int
 	r := rbuf{b: payload}
 	n, ok := r.u8()
 	if !ok {
@@ -1076,6 +1094,16 @@ func (s *server) onDel(p *player, payload []byte) {
 				continue
 			}
 		}
+		// DEL before CLAIM means the selected peer never had a usable copy.
+		// After CLAIM a DEL is a genuine despawn and must not resurrect it.
+		if e.adoptionTried != nil {
+			if load == nil {
+				load = s.pedLoad()
+			}
+			if s.adoptZombie(e, load) {
+				continue
+			}
+		}
 		if len(e.Twins) > 0 && s.handOff(e) {
 			continue
 		}
@@ -1086,6 +1114,10 @@ func (s *server) onDel(p *player, payload []byte) {
 }
 
 func (s *server) handOffTo(e *entity, heir *player, key uint32) {
+	s.transferOwner(e, heir, key, false)
+}
+
+func (s *server) transferOwner(e *entity, heir *player, key uint32, resume bool) {
 	old := e.Owner
 	s.world.transfer(e, heir.ID, key)
 	oldP := s.byID[old]
@@ -1100,6 +1132,15 @@ func (s *server) handOffTo(e *entity, heir *player, key uint32) {
 	w := wbuf{}
 	w.u32(e.ID)
 	w.u16(heir.ID)
+	if resume {
+		w.u8(1)
+		w.u8(e.Spawn[4])
+		w.u8(e.Spawn[0])
+		if e.Spawn[0] == pedSquad && e.threat.until > s.now {
+			w.u16(e.threat.id)
+			w.u16(uint16(e.threat.until - s.now))
+		}
+	}
 	s.sendRel(heir, msgOwner, w.b)
 	for _, o := range s.players {
 		if o != heir && o.stream[e.ID] {
@@ -1117,6 +1158,11 @@ func (s *server) handOff(e *entity) bool {
 		return false
 	}
 	if e.Kind == kindPed {
+		// Never promote a render-only special or human after its AI
+		// handoff failed. A real twin already has its own script.
+		if len(e.Twins) == 0 && len(e.Spawn) >= 5 && (e.Spawn[4] != 0 || (len(e.Spawn) >= 6 && e.Spawn[5] != 0)) {
+			return false
+		}
 		if hp, _, ok := pedHealth(e.State); ok && hp == 0 {
 			return false
 		}
@@ -1259,10 +1305,9 @@ func (s *server) wants(p *player, e *entity, have bool) bool {
 	if have {
 		r += 40
 	}
-	if s.vehNeedsMargin(p, e) || s.pedNeedsMargin(p, e) {
-		r += 50
-	}
-	return dist2(p.X, p.Y, e.X, e.Y) <= r*r
+	// Trailer lookup scans the world. Only the 50m fringe needs it.
+	d := dist2(p.X, p.Y, e.X, e.Y)
+	return d <= r*r || (d <= (r+50)*(r+50) && (s.vehNeedsMargin(p, e) || s.pedNeedsMargin(p, e)))
 }
 
 // Per-client stream caps sized to fit safely inside stock GTA SA pools
@@ -1306,7 +1351,7 @@ func (s *server) refreshStreams(p *player) {
 		if len(e.Spawn) >= 5 && e.Spawn[4] > 0 {
 			return 0 // special infected (Tank/Hunter/Charger/Witch)
 		}
-		if len(e.Spawn) >= 1 && e.Spawn[0] == pedSquad {
+		if e.squadMember() {
 			return 1 // player squadmates
 		}
 		return 2
@@ -1494,6 +1539,7 @@ func (s *server) onClaim(p *player, payload []byte) {
 	}
 	if e.Owner == p.ID {
 		s.world.rekey(e, key)
+		e.adoptionTried = nil
 		return
 	}
 	if e.Kind != kindVeh {
@@ -1612,10 +1658,13 @@ func (s *server) onHit(p *player, payload []byte) {
 			return
 		}
 		if attEnt != nil && !attEnt.isPlayer() && attEnt.Kind == kindPed &&
-			len(attEnt.Spawn) > 0 && attEnt.Spawn[0] == pedSquad &&
+			attEnt.squadMember() &&
 			(s.mode == "hold" || s.mode == "crazy" || s.mode == "escape") {
 			return
 		}
+	}
+	if attEnt != nil && attEnt.isPlayer() && (e.isPlayer() || e.squadMember() || (e.Kind == kindVeh && owner.Car == e.ID)) {
+		s.recordSquadHit(owner, p, dmgTenths)
 	}
 	w := wbuf{}
 	w.b = append(w.b, payload...)
@@ -1649,17 +1698,24 @@ func (s *server) onEvent(p *player, payload []byte) {
 		r := rbuf{b: payload[1:]}
 		killer, _ := r.u32()
 		weapon, _ := r.u8()
+		s.forgetThreat(p.ID)
 		p.Dead = true
 		p.Car = 0
 		p.Seat = 255
-		// In wave modes (hold/crazy/versus), immediately remove & unstream unanchored
-		// wave mobs and AI vehicles owned by the dead player so they never remain as
-		// frozen statues during Starting new game.
-		if isWaveMode(s.mode) {
+		// Transfer before the dying client sends its restart DEL batch.
+		s.saveSquadThreats(p)
+		{
+			load := s.pedLoad()
 			var deadGone []uint32
 			for _, id := range s.world.owned(p.ID) {
 				e := s.world.ents[id]
-				if e != nil && !e.isPlayer() && e.Anchor == 0 &&
+				if e == nil || e.isPlayer() {
+					continue
+				}
+				if s.adoptZombie(e, load) {
+					continue
+				}
+				if e.Anchor == 0 && isWaveMode(s.mode) &&
 					(e.Kind == kindPed || (e.Kind == kindVeh && !s.vehHasPlayer(e.ID))) {
 					s.world.remove(id)
 					deadGone = append(deadGone, id)
@@ -1801,20 +1857,16 @@ func (s *server) onEvent(p *player, payload []byte) {
 		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || rel == "" {
 			return
 		}
-		allow, highPrio := s.auth.allowSound3D(rel, sx, sy, s.now)
+		allow, highPrio := s.auth.allowSound3D(rel, sx, sy, s.now, p.Area)
 		if !allow {
 			return
-		}
-		limit := 28
-		if highPrio {
-			limit = 40
 		}
 		w := wbuf{}
 		w.u16(p.ID)
 		w.b = append(w.b, payload...)
 		for _, o := range s.players {
 			if o != p && o.Ready && !o.AFK && o.Area == p.Area &&
-				dist2(o.X, o.Y, sx, sy) <= 120*120 && o.rxSound3D.allow(s.now, limit) {
+				o.allowAudio(s.now, dist2(o.X, o.Y, sx, sy), highPrio) {
 				s.sendUnrel(o, msgEvent, w.b)
 			}
 		}
@@ -1934,7 +1986,9 @@ func (s *server) deathLineEn(p *player, killer uint32, weapon byte) string {
 		case pedZombie:
 			return p.Nick + " was killed by a zombie"
 		case pedSquad:
-			return p.Nick + " was killed by squad"
+			if e.squadMember() {
+				return p.Nick + " was killed by squad"
+			}
 		}
 		return p.Nick + " was killed by an NPC"
 	}
@@ -1965,7 +2019,9 @@ func (s *server) deathLine(p *player, killer uint32, weapon byte) string {
 		case pedZombie:
 			return p.Nick + " убит зомби"
 		case pedSquad:
-			return p.Nick + " убит отрядом"
+			if e.squadMember() {
+				return p.Nick + " убит отрядом"
+			}
 		}
 		return p.Nick + " убит NPC"
 	}
@@ -1982,6 +2038,8 @@ func (s *server) drop(p *player, reason string) {
 		return
 	}
 	fmt.Printf("- %s (%s)\n", p.Nick, reason)
+	s.forgetThreat(p.ID)
+	s.saveSquadThreats(p)
 	delete(s.players, p.Key)
 	delete(s.byID, p.ID)
 	for _, o := range s.players {
@@ -1994,6 +2052,7 @@ func (s *server) drop(p *player, reason string) {
 	}
 	s.leaveGroup(p, "вышел из игры", true)
 	var gone []uint32
+	load := s.pedLoad()
 	for _, id := range s.world.owned(p.ID) {
 		e := s.world.ents[id]
 		if e == nil {
@@ -2009,7 +2068,7 @@ func (s *server) drop(p *player, reason string) {
 				continue
 			}
 		}
-		if s.handOff(e) {
+		if s.adoptZombie(e, load) || s.handOff(e) {
 			continue
 		}
 		s.world.remove(id)
@@ -2268,7 +2327,7 @@ func main() {
 		fmt.Println(err)
 		os.Exit(1)
 	}
-	fmt.Printf("ZAMP %s  %s  mode=%s map=%s  tick=%d  stream=%.0f\n", s.cfg.Hostname, s.conn.LocalAddr(), s.mode, s.mapName, s.cfg.TickRate, s.cfg.Stream)
+	fmt.Printf("ZAMP %s  %s  %s  mode=%s map=%s  tick=%d  stream=%.0f\n", serverVersion, s.cfg.Hostname, s.conn.LocalAddr(), s.mode, s.mapName, s.cfg.TickRate, s.cfg.Stream)
 	go s.readLoop()
 	go s.stdin()
 	s.loop()
