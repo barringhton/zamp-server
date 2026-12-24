@@ -8,26 +8,20 @@ import (
 	"strings"
 )
 
-// The player's own inventory in Zombie Andreas (INV_SYS): food, medkits,
-// bandages, radios, lockpicks and tools, counts in main-script globals.
-// Every game reports its counts (INV) when they change; the server keeps them
-// by nick in inventory.json and hands them back to a game that joins again.
-// Items go only to a member of the giver's group standing next to them
-// (GIVE); nobody can take. The giver's game takes the items off first, and
-// the server passes them on or sends them back.
-
+// The six stackable items retain the native INV_SYS order without the
+// canister. The seventh wire index carries the whole can, including fuel.
 const (
 	invItems     = 6
 	invMax       = 9999
 	invRadioIdx  = 3
 	invMaxWeight = 49.9 // ZA Backpack Weight.txt base normal limit (BACKPACK_MAX_149)
-	giveRange    = 5
+	giveRange    = 3.5
 	giveMax      = 99
 )
 
 // Exact item weights from 81.9e VariablesSet.txt (Food, Medkit, Bandages, Radio, Lockpick, Tools).
 var invWeights = [invItems]float64{0.75, 2.0, 0.5, 0.25, 0.15, 2.05}
-var invCaps = [invItems]uint16{66, 24, 99, 1, 99, 24}
+var invCaps = [invItems]uint16{99, 99, 99, 1, 99, 99}
 
 type invItemDef struct {
 	Idx     int
@@ -53,15 +47,33 @@ func invWeight(inv inventory) float64 {
 	return w
 }
 
-func invCanFit(inv inventory, item int, want int) int {
+// PERK_WEIGHT in Backpack Weight.txt adds 10, 15 or 25 kg. The
+// machine-gunner and grenadier kits get another 10 kg. Temporary
+// invulnerability or cheats never remove the multiplayer limit.
+func (p *player) packLimit() float64 {
+	var rank int
+	for _, flag := range p.profile.Skills.Perks[6:9] {
+		if flag != 1 {
+			break
+		}
+		rank++
+	}
+	limit := invMaxWeight + [...]float64{0, 10, 15, 25}[rank]
+	if p.invKit == 5 || p.invKit == 7 {
+		limit += 10
+	}
+	return limit
+}
+
+func (p *player) invCanFit(item int, want int) int {
 	if item < 0 || item >= invItems || want <= 0 {
 		return 0
 	}
-	capLeft := int(invCaps[item]) - int(inv[item])
+	capLeft := int(invCaps[item]) - int(p.Inv[item])
 	if capLeft <= 0 {
 		return 0
 	}
-	remW := invMaxWeight - invWeight(inv)
+	remW := p.packLimit() - p.carriedWeight()
 	if remW < invWeights[item]-0.001 {
 		return 0
 	}
@@ -185,90 +197,183 @@ func invPayload(inv inventory) []byte {
 	return w.b
 }
 
-// onInv: invItems x u16. The first report of a connection is answered with
-// the kept inventory, if there is one; the game takes it over.
-func (s *server) onInv(p *player, payload []byte) {
-	r := rbuf{b: payload}
+// INV reports include the current starting kit and live weight computed
+// by BKCP_WE (weapons and their ammunition also count). A transfer changes
+// both revisions. A report, PARTY fragment or BYE already in flight cannot
+// undo a completed transfer before either player receives the reply.
+const finalPackBytes = invItems*2 + 4 + 1 + 4
+const canIndex = invItems
+
+func readPack(r *rbuf) (inventory, uint32, byte, float32, bool) {
 	var inv inventory
 	for i := range inv {
 		n, ok := r.u16()
-		if !ok {
-			return
-		}
-		if n > invMax {
-			n = invMax
+		if !ok || n > invMax {
+			return inv, 0, 0, 0, false
 		}
 		inv[i] = n
 	}
-	if !p.InvKnown {
-		p.InvKnown = true
-		if kept, ok := s.inv.byNick[invKey(p.Nick)]; ok && kept != inv {
-			p.Inv = kept
-			s.sendRel(p, msgInv, invPayload(kept))
+	version, ok := r.u32()
+	can, a := r.u8()
+	fuel, b := r.f32()
+	return inv, version, can, fuel, ok && a && b && can <= 1 && between(fuel, 0, 25) && (can == 1 || fuel == 0)
+}
+
+func (p *player) packReply() []byte {
+	w := wbuf{b: invPayload(p.Inv)}
+	w.u32(p.invRevision)
+	w.u8(p.profile.Party.GasCan)
+	w.f32(p.profile.Party.CanFuel)
+	return w.b
+}
+
+func (s *server) onInv(p *player, payload []byte) {
+	if s.accounts != nil && (!p.profileReady || p.extracted || p.Dead || p.SpecTarget != 0 || (len(payload) != finalPackBytes+4 && len(payload) != finalPackBytes+5)) {
+		return
+	}
+	r := rbuf{b: payload}
+	inv, version, can, fuel, ok := readPack(&r)
+	weight, hasWeight := r.f32()
+	var kit byte
+	if len(r.b) == 1 {
+		kit, _ = r.u8()
+		if kit > 10 {
 			return
 		}
 	}
-	// Never let a freshly-joined or dead client wipe a saved non-empty inventory to all zeros.
-	if inv == (inventory{}) && (p.Dead || s.now-p.JoinedAt < 5000) {
-		if kept, ok := s.inv.byNick[invKey(p.Nick)]; ok && kept != (inventory{}) {
+	if len(payload) == invItems*2 && s.accounts == nil {
+		version, ok, hasWeight = p.invRevision, true, true
+		weight = float32(invWeight(inv))
+	}
+	if !ok || !hasWeight || version != p.invRevision || !between(weight, 0, 10000) {
+		return
+	}
+	first := !p.InvKnown
+	p.InvKnown = true
+	// A player can legitimately consume the last item right after joining.
+	if first || (s.accounts == nil && inv == (inventory{}) && (p.Dead || s.now-p.JoinedAt < 5000)) {
+		if kept, found := s.keptPack(p); found && (kept != inv || first && (can != p.profile.Party.GasCan || fuel != p.profile.Party.CanFuel)) {
 			p.Inv = kept
-			s.sendRel(p, msgInv, invPayload(kept))
+			s.sendRel(p, msgInv, p.packReply())
 			return
 		}
 	}
 	p.Inv = inv
-	s.inv.put(p.Nick, inv)
+	p.invWeight, p.invKit = weight, kit
+	if s.accounts != nil && (hasRescue(s.auto)) && (can != p.profile.Party.GasCan || fuel != p.profile.Party.CanFuel) {
+		p.profile.Party.GasCan, p.profile.Party.CanFuel = can, fuel
+		p.profile.HasParty = true
+		p.queueProfile()
+	}
+	s.savePack(p)
 }
 
-func giveReply(kind byte, other uint16, item byte, n uint16) []byte {
+func (s *server) replyGive(p *player, kind byte, other uint16, item byte, n uint16, fuel float32) {
+	s.replyTransfer(p, kind, other, item, n, fuel, 0)
+}
+
+// Denials carry a short reason for the native panel, which covers chat.
+const (
+	noRecipient byte = iota + 1
+	notGrouped
+	notOnFoot
+	tooFar
+	packNotReady
+	noCan
+	hasCan
+	notEnough
+	hasRadio
+	noRoom
+)
+
+func (s *server) replyTransfer(p *player, kind byte, other uint16, item byte, n uint16, fuel float32, reason byte) {
+	if kind != giveReturned {
+		p.invRevision++
+	}
 	w := wbuf{}
 	w.u8(kind)
 	w.u16(other)
 	w.u8(item)
 	w.u16(n)
-	return w.b
+	w.u32(p.invRevision)
+	w.f32(fuel)
+	if kind == giveReturned {
+		w.u8(reason)
+	}
+	s.sendRel(p, msgGive, w.b)
 }
 
-// onGive: u16 to, u8 item, u16 n, already taken off the giver. Both get
-// u8 kind, u16 the other player, u8 item, u16 n.
+func (p *player) carriedWeight() float64 {
+	return max(float64(p.invWeight), invWeight(p.Inv)+float64(p.profile.Party.CanFuel)*0.35)
+}
+
+// There is only one operation. The sender is the authenticated session
+// itself. The target id identifies the recipient and can never be debited.
 func (s *server) onGive(p *player, payload []byte) {
 	r := rbuf{b: payload}
 	to, ok1 := r.u16()
 	item, ok2 := r.u8()
 	n, ok3 := r.u16()
-	if !ok1 || !ok2 || !ok3 || int(item) >= invItems || n == 0 || n > giveMax {
+	revision, ok4 := r.u32()
+	if !ok4 && len(payload) == 5 && s.accounts == nil {
+		revision, ok4 = p.invRevision, true
+	}
+	if !ok1 || !ok2 || !ok3 || !ok4 || len(r.b) != 0 || item > canIndex || n == 0 || n > giveMax || item == canIndex && n != 1 {
 		return
 	}
 	t := s.byID[to]
-	why := ""
-	switch {
-	case t == nil || !t.Ready || t == p:
-		why = "игрока нет рядом"
-	case p.Group == 0 || t.Group != p.Group:
-		why = "передавать можно только своей группе"
-	case p.Dead || t.Dead:
-		why = "мёртвым не передать"
-	case dist2(p.X, p.Y, t.X, t.Y) > giveRange*giveRange:
-		why = "подойди ближе"
-	case !p.InvKnown || !t.InvKnown:
-		why = "инвентарь ещё не загружен"
-	case p.Inv[item] < n:
-		why = "у тебя столько нет"
-	case int(item) == invRadioIdx && int(t.Inv[item])+int(n) > 1:
-		why = "у " + t.Nick + " уже есть рация (макс. 1)"
-	case invCanFit(t.Inv, int(item), int(n)) < int(n):
-		why = "у " + t.Nick + " не хватает места по весу"
+	fuel := float32(0)
+	var added float64
+	if item == canIndex {
+		fuel = p.profile.Party.CanFuel
+		added = float64(fuel) * 0.35
+	} else {
+		added = invWeights[item] * float64(n)
 	}
-	if why != "" {
-		s.sendRel(p, msgGive, giveReply(giveReturned, to, item, n))
-		s.sys(p, "Не передано: "+why)
+	var why byte
+	switch {
+	case t == nil || !p.Ready || !t.Ready || t == p || t.SpecTarget != 0 || p.SpecTarget != 0:
+		why = noRecipient
+	case p.Group == 0 || t.Group != p.Group:
+		why = notGrouped
+	case p.Dead || t.Dead || p.Car != 0 || t.Car != 0:
+		why = notOnFoot
+	case p.Area != t.Area || dist2(p.X, p.Y, t.X, t.Y)+(p.Z-t.Z)*(p.Z-t.Z) > giveRange*giveRange:
+		why = tooFar
+	case p.extracted || t.extracted || !p.InvKnown || !t.InvKnown || revision != p.invRevision || s.accounts != nil && (!p.profileReady || !t.profileReady):
+		why = packNotReady
+	case item == canIndex && (s.accounts == nil || p.profile.Party.GasCan != 1 || !between(fuel, 0, 25)):
+		why = noCan
+	case item == canIndex && t.profile.Party.GasCan != 0:
+		why = hasCan
+	case item < invItems && p.Inv[item] < n:
+		why = notEnough
+	case item == invRadioIdx && int(t.Inv[item])+int(n) > 1:
+		why = hasRadio
+	case t.carriedWeight()+added > t.packLimit()+0.001 || item < invItems && t.invCanFit(int(item), int(n)) < int(n):
+		why = noRoom
+	}
+	if why != 0 {
+		s.replyTransfer(p, giveReturned, to, item, n, 0, why)
 		return
 	}
-	p.Inv[item] -= n
-	t.Inv[item] += n
-	s.inv.put(p.Nick, p.Inv)
-	s.inv.put(t.Nick, t.Inv)
-	s.inv.save()
-	s.sendRel(p, msgGive, giveReply(giveDone, t.ID, item, n))
-	s.sendRel(t, msgGive, giveReply(giveGot, p.ID, item, n))
+	p.invWeight = float32(max(0, p.carriedWeight()-added))
+	t.invWeight = float32(t.carriedWeight() + added)
+	if item == canIndex {
+		p.profile.Party.GasCan, p.profile.Party.CanFuel = 0, 0
+		t.profile.Party.GasCan, t.profile.Party.CanFuel = 1, fuel
+		t.profile.HasParty = true
+		p.queueProfile()
+		t.queueProfile()
+	} else {
+		p.Inv[item] -= n
+		t.Inv[item] += n
+		s.savePack(p)
+		s.savePack(t)
+		if s.accounts == nil {
+			s.inv.save()
+		}
+	}
+	s.replyGive(p, giveDone, t.ID, item, n, 0)
+	s.replyGive(t, giveGot, p.ID, item, n, fuel)
 }

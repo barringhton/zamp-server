@@ -11,6 +11,7 @@ import (
 // stream only covers what is near) and talk in /g.
 
 const (
+	msgMeet        = 40
 	inviteMs       = 60000
 	inviteRange    = 15
 	groupEveryMs   = 500
@@ -143,7 +144,7 @@ func (s *server) leaveGroup(p *player, why string, persist bool) {
 	}
 	p.Group = 0
 	if s.players[p.Key] == p {
-		s.sendRel(p, msgGroup, []byte{0})
+		s.sendGroup(p)
 	}
 	rest := s.members(g)
 	whyEn := why
@@ -155,7 +156,9 @@ func (s *server) leaveGroup(p *player, why string, persist bool) {
 	case "перешёл в другую группу":
 		whyEn = "switched to another group"
 	}
-	s.groupSayL(g, p.Nick+" "+why, p.Nick+" "+whyEn)
+	if !persist {
+		s.groupSayL(g, p.Nick+" "+why, p.Nick+" "+whyEn)
+	}
 	if len(rest) == 1 {
 		if persist {
 			s.savedGroup[strings.ToLower(rest[0].Nick)] = savedGroupEntry{Group: g, Until: s.now + groupPersistMs}
@@ -163,8 +166,10 @@ func (s *server) leaveGroup(p *player, why string, persist bool) {
 			delete(s.savedGroup, strings.ToLower(rest[0].Nick))
 		}
 		rest[0].Group = 0
-		s.sysL(rest[0], "[Группа] распалась", "[Group] disbanded")
-		s.sendRel(rest[0], msgGroup, []byte{0})
+		if !persist {
+			s.sysL(rest[0], "[Группа] Группа распущена.", "[Group] Disbanded.")
+		}
+		s.sendGroup(rest[0])
 	} else {
 		for _, m := range rest {
 			s.sendGroup(m)
@@ -213,6 +218,7 @@ func (s *server) restoreGroup(p *player) {
 		return
 	}
 	p.Group = ent.Group
+	s.groupSayL(p.Group, p.Nick+" вернулся в группу.", p.Nick+" rejoined the group.")
 	for _, m := range s.members(p.Group) {
 		s.sendGroup(m)
 	}
@@ -247,9 +253,29 @@ func (s *server) cmdGroupChat(p *player, text string) {
 	}
 }
 
+// F_NAME1..3 are local keys. Resolve a custom NPC name from the owning
+// player's saved slot, never from a different player's dictionary.
+func (m *player) squadLabel(key string) string {
+	if len(key) == 7 && key[:6] == "F_NAME" && key[6] >= '1' && key[6] <= '3' {
+		i := key[6] - '1'
+		party := &m.profile.Party
+		if m.profile.HasParty && party.Members&(1<<i) != 0 {
+			name := strings.TrimRight(string(party.Crew[i].Name[:]), "\x00")
+			if name != "" {
+				return "!" + name
+			}
+		}
+		return ""
+	}
+	if strings.HasPrefix(key, "!") {
+		return ""
+	}
+	return key
+}
+
 // groupPayload: u8 n, then n x (u16 id, f32 x, y, z, u16 health, u8 flags,
 // u8 armour, u16 squad-list percent, u8 its colour tier), followed by
-// n x (u8 squadCount, squadCount x (u16 model, u8 pct, u8 tier)).
+// n x (u8 squadCount, squadCount x (GXT key or !literal, u16 pct, u8 tier)).
 func (s *server) groupPayload(p *player) []byte {
 	w := wbuf{}
 	ms := s.members(p.Group)
@@ -286,7 +312,7 @@ func (s *server) groupPayload(p *player) []byte {
 		w.u8(byte(n))
 		for i := 0; i < n; i++ {
 			sq := m.Squad[i]
-			w.str(sq.Key, 8)
+			w.str(m.squadLabel(sq.Key), 17)
 			w.u16(sq.Pct)
 			w.u8(sq.Tier)
 		}
@@ -295,7 +321,39 @@ func (s *server) groupPayload(p *player) []byte {
 }
 
 func (s *server) sendGroup(p *player) {
-	s.sendRel(p, msgGroup, s.groupPayload(p))
+	s.writeGroup(p, true)
+}
+
+// A large group can exceed a datagram even without any recruits. Keep the
+// normal one-packet format for small groups. Reassemble a full snapshot
+// before replacing radar blips so one lost part doesn't drop teammates.
+func (s *server) writeGroup(p *player, reliable bool) {
+	emit := s.sendUnrel
+	if reliable {
+		emit = s.sendRel
+	}
+	// Membership changes are reliable, movement is not. Sequence both
+	// together, including the final empty list, so a delayed movement
+	// packet cannot resurrect a player after a disband or a long pause.
+	p.groupSeq++
+	w := wbuf{b: s.groupPayload(p)}
+	w.u32(p.groupSeq)
+	b := w.b
+	const size = maxDatagram - hdrLen - 2 - 7
+	if len(b) <= size+7 {
+		emit(p, msgGroup, b)
+		return
+	}
+	n := (len(b) + size - 1) / size
+	for i := 0; i < n; i++ {
+		w := wbuf{}
+		w.u8(255)
+		w.u32(p.groupSeq)
+		w.u8(byte(i))
+		w.u8(byte(n))
+		w.b = append(w.b, b[i*size:min(len(b), (i+1)*size)]...)
+		emit(p, msgGroup, w.b)
+	}
 }
 
 // onCamp: u8 camp, u16 attacker (0: the sender). A Zombie Andreas camp was
@@ -341,8 +399,58 @@ func (s *server) groupTick() {
 	}
 	s.groupAt = s.now
 	for _, p := range s.players {
-		if p.Group != 0 {
-			s.sendUnrel(p, msgGroup, s.groupPayload(p))
+		if p.Group != 0 && !p.Paused && (!p.AFK || s.now-p.Heard < 3000) {
+			s.writeGroup(p, false)
 		}
 	}
+}
+
+// FM broadcasts either the personal waypoint or the sender's position.
+// A group receives a separate, temporary blip. This never changes the
+// individual waypoint used by the single-player radio's supply drops.
+func (s *server) onMeet(p *player, payload []byte) {
+	if (!hasRescue(s.auto)) || !p.Ready || !p.profileReady || p.Dead || p.SpecTarget != 0 {
+		return
+	}
+	if p.Group == 0 {
+		s.sysL(p, "Сначала вступите в группу.", "Join a group first.")
+		return
+	}
+	if !p.InvKnown || p.Inv[invRadioIdx] == 0 {
+		s.sysL(p, "Нужна рация.", "You need a radio.")
+		return
+	}
+	if s.now < p.meetAfter {
+		s.sysL(p, "Подождите немного перед следующей передачей.", "Wait a moment before sending another location.")
+		return
+	}
+	x, y, z := p.X, p.Y, p.Z
+	switch len(payload) {
+	case 8:
+		r := rbuf{b: payload}
+		x, _ = r.f32()
+		y, _ = r.f32()
+		z = 0
+	case 0:
+		if p.Area != 0 {
+			s.sysL(p, "Выйдите на улицу или поставьте метку на карте.", "Go outside or set a waypoint on the map.")
+			return
+		}
+	default:
+		return
+	}
+	if !between(x, -15000, 15000) || !between(y, -15000, 15000) || !between(z, -80, 1500) {
+		return
+	}
+	p.meetAfter = s.now + 5000
+	w := wbuf{}
+	w.f32(x)
+	w.f32(y)
+	w.f32(z)
+	w.u32(uint32(s.now + 120000))
+	for _, m := range s.members(p.Group) {
+		s.sendRel(m, msgMeet, w.b)
+	}
+	s.groupSayL(p.Group, p.Nick+" отметил место встречи на карте. Жёлтая метка исчезнет через две минуты.",
+		p.Nick+" marked the meeting point. The yellow marker lasts two minutes.")
 }

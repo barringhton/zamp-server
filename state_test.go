@@ -329,7 +329,7 @@ func TestCarFuelEventDeliveredToOwner(t *testing.T) {
 	w.f32(10)
 	w.u32(carID)
 	w.u8(2)
-	w.u16(8500)
+	w.f32(85.125)
 	b.rel(msgEvent, w.b)
 
 	ev := rbuf{b: a.wait(msgEvent)}
@@ -340,8 +340,8 @@ func TestCarFuelEventDeliveredToOwner(t *testing.T) {
 	ev.f32()
 	gotCar, _ := ev.u32()
 	gotFl, _ := ev.u8()
-	gotFuel, _ := ev.u16()
-	if from != b.id || typ != evCarFuel || gotCar != carID || gotFl != 2 || gotFuel != 8500 {
-		t.Fatalf("got from=%d typ=%d car=%d fl=%d fuel=%d", from, typ, gotCar, gotFl, gotFuel)
+	gotFuel, _ := ev.f32()
+	if from != b.id || typ != evCarFuel || gotCar != carID || gotFl != 2 || gotFuel != 85.125 {
+		t.Fatalf("got from=%d typ=%d car=%d fl=%d fuel=%g", from, typ, gotCar, gotFl, gotFuel)
 	}
 }

@@ -50,8 +50,7 @@ const (
 	msgEvent   = 21
 	msgRcon    = 22
 	msgRconOut = 23
-	msgDev     = 24
-	msgDevOut  = 25
+	// Keep 24 and 25 unused. Older clients used these for development.
 	msgKick     = 26
 	msgMode     = 27
 	msgState    = 28

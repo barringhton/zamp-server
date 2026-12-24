@@ -12,26 +12,114 @@ import (
 
 func (s *server) command(p *player, text string) {
 	f := strings.Fields(text)
+	if len(f) == 0 {
+		return
+	}
 	cmd := strings.ToLower(f[0])
 	rest := strings.TrimSpace(text[len(f[0]):])
 	admin := p.Rcon
 	switch cmd {
+	case "/reset":
+		if s.accounts == nil {
+			return
+		}
+		if !p.profileReady || p.profilePath != s.profileFile(p.Nick) {
+			return
+		}
+		if rest != "confirm" || p.resetUntil == 0 || p.resetUntil < s.now {
+			p.resetUntil = s.now + 30000
+			scope := s.mode + "/" + s.mapName
+			s.sysL(p, "Удалить персонажа, вещи и достижения "+scope+"? Аккаунт останется.",
+				"Delete your character, items and achievements in "+scope+"? Your account will remain.")
+			s.sysL(p, "Подтвердите за 30 с командой /reset confirm", "Confirm within 30 seconds with /reset confirm")
+			return
+		}
+		s.resetProfile(p)
+	case "/evac":
+		if !hasRescue(s.auto) {
+			s.sysL(p, "В этом режиме нет спасения.", "Rescue is unavailable in this mode.")
+			return
+		}
+		s.escapeStatus(p)
+		if !s.evacActive {
+			if s.beaconsClosed() {
+				return
+			}
+			s.sysL(p, "Сигнала нет. Используйте рацию в точке спасения.", "No signal. Use your radio at a rescue site.")
+			return
+		}
+		sec := max(int64(0), (s.evacUntil-s.now+999)/1000)
+		distance := math.Sqrt(float64(dist2(p.X, p.Y, s.evacPickup.x, s.evacPickup.y)))
+		timer := fmt.Sprintf("%02d:%02d", sec/60, sec%60)
+		ru, en := "До прибытия "+timer, "Arrival in "+timer
+		if s.evacBoarding {
+			ru, en = "До конца посадки "+timer, "Boarding closes in "+timer
+		} else if sec == 0 {
+			ru, en = "Транспорт на подходе", "Transport approaching"
+		}
+		s.sysL(p, fmt.Sprintf("%s. До точки %.0f м.", ru, distance), fmt.Sprintf("%s. Distance %.0f m.", en, distance))
+		s.sendEvac(p)
+	case "/progress":
+		unlocked := 0
+		for _, n := range p.profile.Achievements {
+			unlocked += int(n)
+		}
+		v := p.profile
+		model := fmt.Sprint(v.Skin)
+		if s.auto == 4 || s.auto == 3 || s.auto == 5 {
+			model = "по роли"
+			if p.Lang == "en" {
+				model = "role"
+			}
+		}
+		if s.auto == 0 && v.Faction > 0 && v.Faction <= 4 {
+			ru := [...]string{"", "Военные", "Бандиты", "Фермеры", "Каратели"}
+			en := [...]string{"", "Army", "Bandits", "Farmers", "SWAT"}
+			s.sysL(p, fmt.Sprintf("%s | Скин %s | Достижения %d/147", ru[v.Faction], model, unlocked),
+				fmt.Sprintf("%s | Skin %s | Achievements %d/147", en[v.Faction], model, unlocked))
+		} else {
+			s.sysL(p, fmt.Sprintf("Спасений %d | Скин %s | Достижения %d/147", v.Rescues, model, unlocked),
+				fmt.Sprintf("Rescues %d | Skin %s | Achievements %d/147", v.Rescues, model, unlocked))
+		}
+		if hasGarage(s.auto) {
+			if v.HasMoney {
+				s.sysL(p, fmt.Sprintf("В кошельке $%d", v.Money), fmt.Sprintf("Wallet $%d", v.Money))
+			}
+			if s.auto == 0 || s.auto == 1 {
+				t := v.LifeSeconds
+				s.sysL(p, fmt.Sprintf("Время жизни %02d:%02d:%02d", t/3600, t/60%60, t%60),
+					fmt.Sprintf("Time alive %02d:%02d:%02d", t/3600, t/60%60, t%60))
+			}
+		}
+		if v.Skills.Level > 0 && hasRescue(s.auto) {
+			ranks := 0
+			for _, r := range v.Skills.Perks {
+				ranks += int(r)
+			}
+			s.sysL(p, fmt.Sprintf("Уровень %d | Опыт %d/%d | Улучшений %d | Очков %d", v.Skills.Level, v.Skills.XP, v.Skills.NextXP, ranks, v.Skills.Points),
+				fmt.Sprintf("Level %d | XP %d/%d | Skill ranks %d | Points %d", v.Skills.Level, v.Skills.XP, v.Skills.NextXP, ranks, v.Skills.Points))
+		}
 	case "/help":
 		if p.Lang == "en" {
 			lines := []string{
 				"Commands (scroll: wheel or PgUp/PgDn):",
 				"/help - list commands",
+				"/progress - character stats | /reset - start over",
 				"/language [ru|en] - switch language",
 				"/players - online players, HP, armor, ping",
 				"/pm <id|nick> <text> - private message",
 				"/me <action> - action message",
-				"/kill - respawn character",
-				"/invite [id] - invite to group (nearest if no id)",
+				"/kill - respawn your character",
+				"/invite [id|nick] - invite a player (nearest by default)",
 				"/accept - accept group invite",
 				"/group - current group members",
 				"/g <text> - group chat",
 				"/leave - leave group",
-				"/team [surv|inf] - switch side in versus",
+			}
+			if hasRescue(s.auto) {
+				lines = append(lines, "/rescue - mark the nearest rescue site | /evac - rescue status")
+			} else if s.auto == 4 {
+				lines = append(lines, "/team [surv|inf] - choose your side for the next round")
 			}
 			if admin {
 				lines = append(lines,
@@ -41,18 +129,18 @@ func (s *server) command(p *player, text string) {
 					"/gun [id|nick] <id|name> [ammo] - give weapon (or /giveweapon)",
 					"/guns [id|nick] - open categorized weapon menu (or /weapons)",
 					"/god - toggle invincibility (god mode)",
-					"/spec <id|nick|off> - hidden spectate a player",
+					"/spec <id|nick|off> - spectate a player in private",
 					"/slap <id|nick> - launch player upward (unstuck/warn)",
-					"/jetpack - spawn/remove jetpack",
+					"/jetpack - equip or remove a jetpack",
 					"/clearchat - clear chat for all players",
 					"/kick <id|nick> [reason] - kick player",
 					"/ban <id|nick> <minutes> [reason] - IP ban player",
 					"/unban <ip> - remove IP ban",
 					"/tp <id|nick> - teleport to player",
 					"/gethere <id|nick|all> - teleport player (or all) to you",
-					"Map marker (Esc -> Map): auto-teleports on pause exit (RCON)",
+					"Set a waypoint on the pause map to teleport when you resume.",
 					"/mode [name] - list or change mode",
-					"/loc [num|-1] - pick hold base",
+					"/loc [num|-1] - select the next Hold base",
 					"/time <h> [m] - set time",
 					"/date <dd> <mm> - set date",
 					"/weather <id|-1> - set weather (-1 random)",
@@ -66,25 +154,30 @@ func (s *server) command(p *player, text string) {
 			lines := []string{
 				"Команды (прокрутка: колесо или PgUp/PgDn):",
 				"/help - список команд",
+				"/progress - статистика и достижения | /reset - новый персонаж",
 				"/language [ru|en] - сменить язык",
 				"/players - список игроков, HP, броня, пинг",
 				"/pm <id|ник> <текст> - личное сообщение",
 				"/me <действие> - действие от 3-го лица",
-				"/kill - респавн персонажа",
-				"/invite [id] - позвать в группу (без id - ближайшего)",
+				"/kill - возродиться",
+				"/invite [id|ник] - позвать в группу (по умолчанию ближайшего)",
 				"/accept - принять приглашение в группу",
 				"/group - состав группы",
 				"/g <текст> - чат группы",
 				"/leave - выйти из группы",
-				"/team [surv|inf] - сменить сторону в versus",
+			}
+			if hasRescue(s.auto) {
+				lines = append(lines, "/rescue - ближайшая точка спасения | /evac - ход спасения")
+			} else if s.auto == 4 {
+				lines = append(lines, "/team [surv|inf] - выбрать сторону на следующий раунд")
 			}
 			if admin {
 				lines = append(lines,
-					"RCON команды:",
+					"Команды RCON:",
 					"/givemoney [id|ник] <сумма> - выдать деньги (или /money)",
 					"/giveitem [id|ник] <предмет> [кол-во] - выдать предмет инвентаря (или /item)",
 					"/gun [id|ник] <id|имя> [патроны] - выдать оружие (или /giveweapon)",
-					"/guns [id|ник] - открыть удобное меню оружия по категориям",
+					"/guns [id|ник] - открыть меню оружия",
 					"/god - включить/выключить неуязвимость",
 					"/spec <id|ник|off> - скрытое наблюдение за игроком",
 					"/slap <id|ник> - подбросить игрока вверх",
@@ -133,7 +226,7 @@ func (s *server) command(p *player, text string) {
 			if o.Rcon {
 				mark += " [RCON]"
 			}
-			if o.AFK {
+			if o.AFKSince > 0 {
 				sec := (s.now - o.AFKSince) / 1000
 				if sec < 0 {
 					sec = 0
@@ -222,15 +315,31 @@ func (s *server) command(p *player, text string) {
 			s.sysL(p, "/team работает только в режиме versus", "/team only works in versus mode")
 			return
 		}
-		flag := byte(12) // toggle
+		// A team request applies at the next round boundary. Changing
+		// INF_SIDE live can leave the old infected death thread running.
+		if !s.match.Active || s.match.Kind != matchVersus || !p.Ready {
+			s.sysL(p, "Дождитесь начала раунда.", "Wait for the round to start.")
+			return
+		}
+		if s.match.Round == 5 {
+			s.sysL(p, "Идёт последний раунд.", "This is the final round.")
+			return
+		}
+		flip := byte(s.match.Round & 1)
+		want := p.versusSide ^ flip ^ 1
 		if len(f) >= 2 {
-			if f[1] == "0" || strings.EqualFold(f[1], "surv") {
-				flag = 4
-			} else if f[1] == "1" || strings.EqualFold(f[1], "inf") || strings.EqualFold(f[1], "zomb") {
-				flag = 8
+			switch strings.ToLower(f[1]) {
+			case "0", "surv":
+				want = 0
+			case "1", "inf", "zomb":
+				want = 1
+			default:
+				s.sysL(p, "/team surv или /team inf", "/team surv or /team inf")
+				return
 			}
 		}
-		s.sendRel(p, msgSpawn, spawnPayload(0, 0, 0, 0, flag))
+		p.versusSide = want ^ flip
+		s.sendRel(p, msgSpawn, spawnPayload(float32(p.versusSide), 0, 0, 0, 4<<want))
 	case "/loc":
 		if !admin {
 			s.sysL(p, "Только для RCON", "RCON only")
@@ -254,13 +363,13 @@ func (s *server) command(p *player, text string) {
 			return
 		}
 		if loc < 0 {
-			s.holdLoc = byte(rand.Intn(maxLoc))
-		} else {
-			s.holdLoc = byte(loc)
+			loc = rand.Intn(maxLoc)
 		}
+		nextBase := byte(loc)
+		s.holdNext = &nextBase
 		s.sysAllL(
-			fmt.Sprintf("База hold #%d. Перезапустите режим (/mode %s), чтобы перейти на неё.", s.holdLoc, s.mode),
-			fmt.Sprintf("Hold base #%d selected. Restart the mode (/mode %s) to switch.", s.holdLoc, s.mode),
+			fmt.Sprintf("Выбрана база №%d. Для перехода введите /mode %s.", nextBase, s.mode),
+			fmt.Sprintf("Base #%d selected. Use /mode %s to switch.", nextBase, s.mode),
 		)
 	case "/mode":
 		if len(f) < 2 {
@@ -345,7 +454,7 @@ func (s *server) command(p *player, text string) {
 			return
 		}
 		if p.Rcon && len(f) >= 2 {
-			s.sys(p, s.console(rest, nil))
+			s.sys(p, s.console(rest, p))
 			return
 		}
 		s.sysL(p, "/rcon login пароль", "/rcon login password")
@@ -365,7 +474,7 @@ func (s *server) command(p *player, text string) {
 		}
 		reason := strings.TrimSpace(strings.TrimPrefix(rest, f[1]))
 		if reason == "" {
-			reason = "kicked"
+			reason = tr(t, "Вас исключили с сервера", "You were kicked from the server")
 		}
 		s.kick(t, reason)
 	case "/ban":
@@ -398,13 +507,13 @@ func (s *server) command(p *player, text string) {
 				fmt.Sprintf("%s забанен на %d мин (%s)", t.Nick, mins, reason),
 				fmt.Sprintf("%s was banned for %d min (%s)", t.Nick, mins, reason),
 			)
-			s.kick(t, fmt.Sprintf("ban %dm: %s", mins, reason))
+			s.kick(t, fmt.Sprintf(tr(t, "Бан на %d мин. %s", "Banned for %d min. %s"), mins, reason))
 		} else {
 			s.sysAllL(
 				fmt.Sprintf("%s забанен на %d мин", t.Nick, mins),
 				fmt.Sprintf("%s was banned for %d min", t.Nick, mins),
 			)
-			s.kick(t, fmt.Sprintf("ban %dm", mins))
+			s.kick(t, fmt.Sprintf(tr(t, "Бан на %d мин.", "Banned for %d min."), mins))
 		}
 	case "/unban":
 		if !admin {
@@ -545,33 +654,34 @@ func (s *server) command(p *player, text string) {
 			}
 			want = n
 		}
-		fit := invCanFit(target.Inv, idx, want)
+		fit := target.invCanFit(idx, want)
 		if fit <= 0 {
 			if idx == invRadioIdx {
 				s.sysL(p, "У игрока уже есть рация (максимум 1)", "Player already has a radio (max 1)")
 			} else {
 				s.sysL(p,
-					fmt.Sprintf("Не помещается по весу рюкзака (%.1f / %.1f кг)", invWeight(target.Inv), invMaxWeight),
-					fmt.Sprintf("Exceeds backpack weight limit (%.1f / %.1f kg)", invWeight(target.Inv), invMaxWeight),
+					fmt.Sprintf("Не помещается по весу рюкзака (%.1f / %.1f кг)", target.carriedWeight(), target.packLimit()+0.1),
+					fmt.Sprintf("Exceeds backpack weight limit (%.1f / %.1f kg)", target.carriedWeight(), target.packLimit()+0.1),
 				)
 			}
 			return
 		}
+		target.invWeight = float32(target.carriedWeight() + float64(fit)*invWeights[idx])
 		target.Inv[idx] += uint16(fit)
 		target.InvKnown = true
-		s.inv.put(target.Nick, target.Inv)
+		s.savePack(target)
 		s.inv.save()
-		s.sendRel(target, msgGive, giveReply(giveGot, p.ID, byte(idx), uint16(fit)))
+		s.replyGive(target, giveGot, p.ID, byte(idx), uint16(fit), 0)
 		def := invDefs[idx]
 		if target == p {
 			s.sysL(p,
-				fmt.Sprintf("Выдано: %s x%d (вес %.1f / %.1f кг)", def.NameRu, fit, invWeight(target.Inv), invMaxWeight),
-				fmt.Sprintf("Gave: %s x%d (weight %.1f / %.1f kg)", def.NameEn, fit, invWeight(target.Inv), invMaxWeight),
+				fmt.Sprintf("Выдано: %s x%d (вес %.1f / %.1f кг)", def.NameRu, fit, target.carriedWeight(), target.packLimit()+0.1),
+				fmt.Sprintf("Gave: %s x%d (weight %.1f / %.1f kg)", def.NameEn, fit, target.carriedWeight(), target.packLimit()+0.1),
 			)
 		} else {
 			s.sysL(p,
-				fmt.Sprintf("Выдано %s x%d игроку %s (вес %.1f / %.1f кг)", def.NameRu, fit, target.Nick, invWeight(target.Inv), invMaxWeight),
-				fmt.Sprintf("Gave %s x%d to %s (weight %.1f / %.1f kg)", def.NameEn, fit, target.Nick, invWeight(target.Inv), invMaxWeight),
+				fmt.Sprintf("Выдано %s x%d игроку %s (вес %.1f / %.1f кг)", def.NameRu, fit, target.Nick, target.carriedWeight(), target.packLimit()+0.1),
+				fmt.Sprintf("Gave %s x%d to %s (weight %.1f / %.1f kg)", def.NameEn, fit, target.Nick, target.carriedWeight(), target.packLimit()+0.1),
 			)
 		}
 	case "/giveweapon", "/gun", "/gw":
@@ -757,6 +867,15 @@ func (s *server) teleportPlayer(p *player, x, y, z float32, area byte) {
 	}
 }
 
+// Allow for the vehicle body and the walking companions that arrive next
+// to the admin. A fixed 1.5 m offset can place them inside an occupied car.
+func (s *server) tpMargin(t *player) float32 {
+	if t.Car != 0 || t.profile.HasParty && t.profile.Party.Player.Car != 0 {
+		return 5
+	}
+	return 1.5
+}
+
 func (s *server) cmdTp(p *player, f []string) {
 	if len(f) < 2 {
 		s.sysL(p, "/tp <id|ник>", "/tp <id|nick>")
@@ -767,7 +886,7 @@ func (s *server) cmdTp(p *player, f []string) {
 		s.sysL(p, "Нет такого игрока", "Player not found")
 		return
 	}
-	s.teleportPlayer(p, t.X+1.5, t.Y, t.Z, t.Area)
+	s.teleportPlayer(p, t.X+s.tpMargin(t), t.Y, t.Z, t.Area)
 	s.sysL(p, "Телепорт к "+t.Nick, "Teleported to "+t.Nick)
 }
 
@@ -782,7 +901,7 @@ func (s *server) cmdGetHere(p *player, f []string) {
 			if o == p || !o.Ready {
 				continue
 			}
-			off := float32(1.5 * float32(n+1))
+			off := s.tpMargin(p) + 1.5*float32(n)
 			s.teleportPlayer(o, p.X+off, p.Y, p.Z, p.Area)
 			n++
 		}
@@ -798,13 +917,13 @@ func (s *server) cmdGetHere(p *player, f []string) {
 		s.sysL(p, "Нет такого игрока", "Player not found")
 		return
 	}
-	s.teleportPlayer(t, p.X+1.5, p.Y, p.Z, p.Area)
+	s.teleportPlayer(t, p.X+s.tpMargin(p), p.Y, p.Z, p.Area)
 	s.sysL(p, "Телепортирован к тебе: "+t.Nick, "Teleported to you: "+t.Nick)
 	s.sysL(t, "Админ телепортировал тебя к себе", "An admin teleported you to them")
 }
 
 // console runs an admin command from stdin, rcon or /rcon and returns its output.
-func (s *server) console(line string, from *net.UDPAddr) string {
+func (s *server) console(line string, from *player) string {
 	f := strings.Fields(line)
 	if len(f) == 0 {
 		return ""
@@ -818,7 +937,7 @@ func (s *server) console(line string, from *net.UDPAddr) string {
 		for _, p := range s.players {
 			n, oldest, _ := p.S.backlog(s.now)
 			afk := ""
-			if p.AFK {
+			if p.AFKSince > 0 {
 				afk = fmt.Sprintf(" afk=%ds", (s.now-p.AFKSince)/1000)
 			}
 			fmt.Fprintf(&b, "%d %s hp=%d ar=%d pos=%.1f,%.1f,%.1f car=%d/%d ping=%d streamed=%d lost=%d late=%d unacked=%d/%dms%s %s\n",
@@ -853,7 +972,7 @@ func (s *server) console(line string, from *net.UDPAddr) string {
 	case "kick":
 		if len(f) > 1 {
 			if p := s.findPlayer(f[1]); p != nil {
-				s.kick(p, "kicked")
+				s.kick(p, tr(p, "Вас исключили с сервера", "You were kicked from the server"))
 			}
 		}
 	case "unban":
@@ -864,9 +983,9 @@ func (s *server) console(line string, from *net.UDPAddr) string {
 		}
 	case "mode":
 		if len(f) > 1 && !s.applyMode(f[1], true) {
-			b.WriteString("нет такого режима")
+			b.WriteString(tr(from, "нет такого режима. ", "Unknown mode. "))
 		}
-		fmt.Fprintf(&b, "mode=%s map=%s autoselect=%d", s.mode, s.mapName, s.auto)
+		fmt.Fprintf(&b, "mode=%s map=%s id=%d", s.mode, s.mapName, s.auto)
 	case "time":
 		if len(f) > 1 {
 			if h, err := strconv.Atoi(f[1]); err == nil && h >= 0 && h < 24 {
@@ -883,34 +1002,6 @@ func (s *server) console(line string, from *net.UDPAddr) string {
 			}
 		}
 		fmt.Fprintf(&b, "weather=%d", s.weather)
-	case "lua", "reload":
-		if !s.cfg.DevLua {
-			return "lua выключен (devLua в server.json или ZAMP_DEV=1)"
-		}
-		target, code := "all", "thisScript():reload()"
-		if f[0] == "lua" {
-			if len(f) < 3 {
-				return "lua <id|all> <код>"
-			}
-			target = f[1]
-			code = strings.TrimSpace(rest[len(f[1]):])
-		}
-		n := 0
-		for _, p := range s.players {
-			if target != "all" && s.findPlayer(target) != p {
-				continue
-			}
-			s.devReq++
-			if from != nil {
-				s.devWait[s.devReq] = from
-			}
-			w := wbuf{}
-			w.u32(s.devReq)
-			w.str16(code)
-			s.sendRel(p, msgDev, w.b)
-			n++
-		}
-		fmt.Fprintf(&b, "отправлено %d", n)
 	case "world":
 		// world: what the shared world holds; world reset: forget it, the
 		// games offer theirs again; world <group> <i> <value>: set one fact.
@@ -919,7 +1010,7 @@ func (s *server) console(line string, from *net.UDPAddr) string {
 			for _, p := range s.players {
 				s.sendState(p, stateReset, nil)
 			}
-			b.WriteString("мир сброшен\n")
+			b.WriteString(tr(from, "Мир сброшен.\n", "World reset.\n"))
 		}
 		if len(f) > 3 {
 			i, err1 := strconv.Atoi(f[2])
@@ -942,7 +1033,7 @@ func (s *server) console(line string, from *net.UDPAddr) string {
 				anchored++
 			}
 		}
-		fmt.Fprintf(&b, "мир %s: %d значений, сущностей с якорем %d", s.state.path, len(s.state.vals), anchored)
+		fmt.Fprintf(&b, tr(from, "Мир %s: %d значений, сущностей с якорем %d", "World %s: %d values, %d anchored entities"), s.state.path, len(s.state.vals), anchored)
 		for _, g := range s.state.groups {
 			n, gone := 0, 0
 			for i := uint32(0); i < uint32(g.Count); i++ {
@@ -955,16 +1046,18 @@ func (s *server) console(line string, from *net.UDPAddr) string {
 			}
 			fmt.Fprintf(&b, "\n  %s: %d", g.Name, n)
 			if g.Respawn != nil {
-				fmt.Fprintf(&b, ", нет %d (вернутся через %s)", gone, g.Respawn.After)
+				fmt.Fprintf(&b, tr(from, ", нет %d (вернутся через %s)", ", %d missing (respawn after %s)"), gone, g.Respawn.After)
 			}
 		}
 	case "quit", "exit":
 		go func() {
 			s.shutdown()
 		}()
-		b.WriteString("выключаюсь")
+		b.WriteString(tr(from, "Сервер выключается", "Server shutting down"))
 	default:
-		b.WriteString("say, players, ents, kick <id>, mode <имя>, time <ч>, weather <id|-1>, world [reset | <группа> <i> <значение>], lua <id|all> <код>, reload, quit")
+		b.WriteString(tr(from,
+			"say, players, ents, kick <id>, unban <ip>, mode <имя>, time <ч> [м], weather <id|-1>, world [reset | <группа> <i> <значение>], quit",
+			"say, players, ents, kick <id>, unban <ip>, mode <name>, time <h> [m], weather <id|-1>, world [reset | <group> <i> <value>], quit"))
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
@@ -978,31 +1071,9 @@ func (s *server) onRcon(addr *net.UDPAddr, payload []byte) {
 	}
 	out := "неверный пароль"
 	if s.cfg.Rcon != "" && pass == s.cfg.Rcon {
-		out = s.console(line, addr)
+		out = s.console(line, nil)
 	}
 	w := wbuf{}
 	w.str16(out)
 	s.sendLoose(addr, msgRconOut, w.b)
-}
-
-func (s *server) onDevOut(p *player, payload []byte) {
-	r := rbuf{b: payload}
-	req, ok1 := r.u32()
-	text, ok2 := r.str16()
-	if !ok1 || !ok2 {
-		return
-	}
-	line := fmt.Sprintf("[%s] %s", p.Nick, text)
-	for k := range s.devWait {
-		if s.devReq-k > 256 {
-			delete(s.devWait, k)
-		}
-	}
-	if addr := s.devWait[req]; addr != nil {
-		w := wbuf{}
-		w.str16(line)
-		s.sendLoose(addr, msgRconOut, w.b)
-		return
-	}
-	fmt.Println(line)
 }

@@ -26,7 +26,7 @@ import (
 
 // scmSize identifies the main.scm the offsets below were read from. A game
 // with another SCM gets no groups, rather than wrong ones.
-const scmSize = 7968232
+const scmSize = 7968232 + 8192 // 81.9e with the fixed native session section
 
 type respawnRule struct {
 	When  int32 // value meaning "gone"
@@ -138,11 +138,14 @@ func worldGroups(cfg config) []varGroup {
 }
 
 type worldState struct {
-	groups []varGroup
-	vals   map[uint32]int32
-	since  map[uint32]int64 // unix ms of the last change
-	path   string
-	dirty  bool
+	sharedCars         map[uint64]savedVehicle
+	escapeMS, escapeAt int64
+	escapeRound        uint32
+	groups             []varGroup
+	vals               map[uint32]int32
+	since              map[uint32]int64 // unix ms of the last change
+	path               string
+	dirty              bool
 }
 
 type stateEntry struct {
@@ -207,9 +210,12 @@ func (ws *worldState) entries() []stateEntry {
 }
 
 type stateFile struct {
-	SCM   int              `json:"scm"`
-	Vals  map[string]int32 `json:"vals"`
-	Since map[string]int64 `json:"since"`
+	SharedCars  map[uint64]savedVehicle `json:"sharedCars,omitempty"`
+	EscapeMS    int64                   `json:"escapeMS,omitempty"`
+	EscapeRound uint32                  `json:"escapeRound,omitempty"`
+	SCM         int                     `json:"scm"`
+	Vals        map[string]int32        `json:"vals"`
+	Since       map[string]int64        `json:"since"`
 }
 
 func (ws *worldState) load() {
@@ -218,9 +224,21 @@ func (ws *worldState) load() {
 		return
 	}
 	var f stateFile
-	if err := json.Unmarshal(b, &f); err != nil || f.SCM != scmSize {
-		fmt.Println("мир: не читается", ws.path, err)
+	// Session.txt is appended after the old program. Every world group
+	// uses the same globals, so existing v1.0.3 worlds migrate in place.
+	if err := json.Unmarshal(b, &f); err != nil || (f.SCM != scmSize && f.SCM != 7968232) {
+		fmt.Println("мир: файл не читается или несовместим", ws.path, f.SCM, err)
 		return
+	}
+	for key, car := range f.SharedCars {
+		wreck := car.Health == 0 && properModel(car.Model) && car.Place.valid()
+		if key == 0 || !wreck && !car.valid() {
+			delete(f.SharedCars, key)
+		}
+	}
+	ws.sharedCars = f.SharedCars
+	if f.EscapeMS >= 0 && f.EscapeMS < escapeNewMS {
+		ws.escapeMS, ws.escapeRound = f.EscapeMS, f.EscapeRound
 	}
 	for k, v := range f.Vals {
 		off, err := strconv.ParseUint(k, 10, 32)
@@ -239,7 +257,7 @@ func (ws *worldState) save() {
 	if !ws.dirty || ws.path == "" {
 		return
 	}
-	f := stateFile{SCM: scmSize, Vals: map[string]int32{}, Since: map[string]int64{}}
+	f := stateFile{SharedCars: ws.sharedCars, SCM: scmSize, EscapeMS: ws.escapeMS, EscapeRound: ws.escapeRound, Vals: map[string]int32{}, Since: map[string]int64{}}
 	for off, v := range ws.vals {
 		k := strconv.FormatUint(uint64(off), 10)
 		f.Vals[k] = v
@@ -262,6 +280,9 @@ func (ws *worldState) save() {
 }
 
 func (ws *worldState) reset() {
+	ws.escapeAt, ws.escapeMS = 0, 0
+	ws.sharedCars = nil
+	ws.escapeRound++
 	ws.vals = map[uint32]int32{}
 	ws.since = map[uint32]int64{}
 	ws.dirty = true

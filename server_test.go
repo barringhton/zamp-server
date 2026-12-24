@@ -124,7 +124,6 @@ func startTestServer(t *testing.T) *server {
 	cfg := loadConfig("server.json")
 	cfg.Bind = "127.0.0.1:0"
 	cfg.Rcon = "secret"
-	cfg.DevLua = true
 	s := newServer(cfg, t.TempDir())
 	if err := s.listen(); err != nil {
 		t.Fatal(err)

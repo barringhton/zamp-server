@@ -18,6 +18,7 @@ type entity struct {
 	HaveSeq bool
 	X, Y, Z float32
 	Car     uint32 // vehicle netId for kindPed (0 if on foot)
+	CarKey  uint64 // assigned by the server when a garage snapshot first references this car
 	Trailer uint32 // attached trailer netId for kindVeh (0 if none)
 	// Anchor is non-zero for an entity placed in the world, by a script or
 	// a car generator: a trader, a parked car. Every game runs the same
@@ -65,7 +66,7 @@ func (w *world) twinOf(owner uint16, kind byte, model uint16, x, y, z float32, s
 		bestD = twinRangeCar * twinRangeCar
 	}
 	for _, e := range w.ents {
-		if e.Anchor == 0 || e.Owner == owner || e.Kind != kind || e.Model != model {
+		if e.Anchor == 0 || e.CarKey != 0 || e.Owner == owner || e.Kind != kind || e.Model != model {
 			continue
 		}
 		if skip != nil && skip(e) {
@@ -95,6 +96,9 @@ func (w *world) register(owner uint16, key uint32, kind byte, model uint16, spaw
 	if id, ok := w.byKey[k]; ok {
 		if e := w.ents[id]; e != nil {
 			replaced := e.Kind != kind || e.Model != model || string(e.Spawn) != string(spawn)
+			if e.Model != model || e.Kind != kind {
+				e.CarKey = 0
+			}
 			e.Kind, e.Model, e.Spawn = kind, model, spawn
 			w.setState(e, state, now)
 			return e, replaced
@@ -231,8 +235,8 @@ func pedHealth(state []byte) (uint16, byte, bool) {
 }
 
 const (
-	vehStateFlags  = 40
-	vehStateMin    = 46
+	vehStateFlags  = 42
+	vehStateMin    = 48
 	vehFlagDmg     = 32
 	vehFlagTurret  = 64
 	vehFlagTrailer = 128

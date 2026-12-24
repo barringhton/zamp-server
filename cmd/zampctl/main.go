@@ -2,8 +2,6 @@
 //
 //	zampctl [-s host:port] [-p password] [-w seconds] command...
 //	zampctl players
-//	zampctl lua all "return getCharCoordinates(PLAYER_PED)"
-//	zampctl -f probe.lua lua 1        (code from a file)
 package main
 
 import (
@@ -18,28 +16,16 @@ import (
 
 func main() {
 	addr := flag.String("s", "127.0.0.1:7777", "server")
-	pass := flag.String("p", "changeme", "rcon password")
-	wait := flag.Float64("w", 0, "seconds to wait for replies (default 1, lua 4)")
-	file := flag.String("f", "", "append the contents of this file to the command")
+	pass := flag.String("p", "", "rcon password")
+	wait := flag.Float64("w", 1, "seconds to wait for replies")
 	flag.Parse()
 	line := strings.Join(flag.Args(), " ")
-	if *file != "" {
-		b, err := os.ReadFile(*file)
-		if err != nil {
-			fmt.Println(err)
-			os.Exit(1)
-		}
-		line += " " + string(b)
-	}
 	if strings.TrimSpace(line) == "" {
 		fmt.Println("usage: zampctl [-s host:port] [-p pass] command")
 		os.Exit(2)
 	}
-	if *wait == 0 {
+	if *wait <= 0 {
 		*wait = 1
-		if strings.HasPrefix(line, "lua") || strings.HasPrefix(line, "reload") {
-			*wait = 4
-		}
 	}
 	raddr, err := net.ResolveUDPAddr("udp4", *addr)
 	if err != nil {
