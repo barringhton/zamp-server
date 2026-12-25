@@ -179,6 +179,7 @@ func (s *server) sendProfile(p *player) {
 	if p.profile.HasParty && p.profile.Party.valid() {
 		s.currentRides(p)
 	}
+	s.sendSpawnGates(p)
 	s.sendParty(p)
 	v := p.profile
 	w := wbuf{}
@@ -264,6 +265,7 @@ func (s *server) reopenProfile(p *player) {
 	p.extracted = false
 	p.resetUntil = 0
 	p.Ready = false
+	s.preparePopulation(p)
 	p.JoinedAt = s.now
 	p.InvKnown = false
 	p.invRevision, p.invWeight, p.invKit = 0, 0, 0

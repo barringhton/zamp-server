@@ -215,6 +215,8 @@ func TestGroupPersistsAcrossDeathAndRelaunch(t *testing.T) {
 
 func TestMatchHostMigratesOnDeathAndResetsOnTeamWipe(t *testing.T) {
 	s := newServer(loadConfig("server.json"), t.TempDir())
+	s.applyMode("hold", false)
+	s.holdLoc = 2
 	mk := func(id uint16, nick string) *player {
 		p := &player{ID: id, Key: nick, Nick: nick, S: newSession(), Ready: true, HP: 100}
 		s.players[p.Key], s.byID[p.ID] = p, p
@@ -258,6 +260,8 @@ func TestMatchHostMigratesOnDeathAndResetsOnTeamWipe(t *testing.T) {
 
 func TestMatchRejectsWaveRegression(t *testing.T) {
 	s := newServer(loadConfig("server.json"), t.TempDir())
+	s.applyMode("hold", false)
+	s.holdLoc = 2
 	a := &player{ID: 1, Key: "A", Nick: "Player1", S: newSession(), Ready: true, HP: 100}
 	s.players[a.Key], s.byID[a.ID] = a, a
 	s.host = a.ID

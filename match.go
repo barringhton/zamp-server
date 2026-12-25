@@ -81,6 +81,11 @@ func (s *server) preferredHost() uint16 {
 	return id
 }
 
+func arenaTransit(state []byte) bool {
+	x, y, z, ok := blobPos(state)
+	return ok && z > 2600 && x > -12 && x < 68 && y > -12 && y < 68
+}
+
 func validServerArena(x, y, z float32) bool {
 	if x != x || y != y || z != z {
 		return false
@@ -170,6 +175,7 @@ func (s *server) rollHoldLoc() {
 
 func (s *server) resetMatch() {
 	s.match = matchState{}
+	s.matchEpoch++
 	s.rollHoldLoc()
 }
 
@@ -182,6 +188,9 @@ func (s *server) matchPayload() []byte {
 		w.u8(0)
 		if s.auto == 3 {
 			w.u8(s.holdLoc)
+		} else if s.rotatingArena() {
+			w.u8(255) // no Hold base
+			w.u32(s.matchEpoch)
 		}
 		return w.b
 	}
@@ -200,6 +209,18 @@ func (s *server) matchPayload() []byte {
 		w.u32(uint32(s.match.TotalA))
 		w.u32(uint32(s.match.TotalB))
 	}
+	// A reliable host handoff can spend several seconds waiting for the
+	// previous packet. New clients age the countdown from this sample.
+	if s.match.timedArena() && !s.match.Frozen {
+		w.u32(uint32(s.now))
+	} else if s.match.Kind == matchVersus || s.match.Kind == matchCrazy {
+		w.u32(0)
+	}
+	// A fresh clock can arrive before the reliable end of the last game.
+	// Round 1 alone cannot identify which game these coordinates belong to.
+	if s.match.Kind == matchVersus || s.match.Kind == matchCrazy {
+		w.u32(s.matchEpoch)
+	}
 	return w.b
 }
 
@@ -217,12 +238,37 @@ func (s *server) broadcastMatch(except *player) {
 }
 
 func (s *server) onMatch(p *player, payload []byte) {
-	if p.ID != s.host || p.AFK {
+	tagged := s.rotatingArena() && (len(payload) == 5 && payload[0] == 0 ||
+		len(payload) == 38 && payload[0] == matchCrazy || len(payload) == 46 && payload[0] == matchVersus)
+	if tagged {
+		r := rbuf{b: payload[len(payload)-4:]}
+		epoch, _ := r.u32()
+		if epoch != s.matchEpoch || p.ID != s.host {
+			if p.ID == s.host || len(payload) == 5 {
+				s.sendMatch(p)
+			}
+			return
+		}
+		payload = payload[:len(payload)-4]
+	}
+	if p.ID != s.host {
 		return
 	}
-	if len(payload) == 1 && payload[0] == 0 && s.match.Active && (s.match.Kind == matchCrazy || s.match.Kind == matchVersus) {
-		s.resetMatch()
-		s.broadcastMatch(nil)
+	if len(payload) == 1 && payload[0] == 0 {
+		if s.match.Active && (s.match.Kind == matchCrazy || s.match.Kind == matchVersus) && (!p.AFK || tagged && !p.Paused) {
+			if tagged {
+				// Loading the new game intentionally suppresses the position
+				// stream. The accepted reset is the last live frame.
+				p.LastSync = s.now
+			}
+			s.resetMatch()
+			s.broadcastMatch(nil)
+		} else if tagged {
+			s.sendMatch(p)
+		}
+		return
+	}
+	if p.AFK {
 		return
 	}
 	if len(payload) != 34 && (len(payload) != 42 || payload[0] != matchVersus) {
@@ -291,6 +337,12 @@ func (s *server) onMatch(p *player, payload []byte) {
 	// packet or host handoff. A new wave is the only new deadline.
 	correctClock := false
 	if m := s.match; m.timedArena() && m.Kind == kind && m.Round == int32(round) && m.Phase == phase {
+		if (kind == matchCrazy || kind == matchVersus) && (dist2(m.ArenaX, m.ArenaY, ax, ay) > 12*12 || az < m.ArenaZ-8 || az > m.ArenaZ+8) {
+			// Two hosts may finish a wave during a link outage. The first
+			// accepted location wins. Do not mix scores or clocks either.
+			s.sendMatch(p)
+			return
+		}
 		remaining := uint32(m.remaining(s.now))
 		// Native Crazy awards time for special kills and downed
 		// helicopters. Let those reductions stand for the whole party.

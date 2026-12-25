@@ -33,7 +33,8 @@ func (b *rateBucket) allow(now int64, limit int) bool {
 }
 
 type authState struct {
-	takenPickups  map[string]int64 // "model@gx,gy" -> server ms
+	takenPickups  map[pickupPoint]pickupTaken
+	lootCheckAt   int64
 	recentExpl    map[string]int64 // "gx,gy" -> server ms
 	recentSound3D map[string]int64 // "path@gx,gy" -> server ms
 	nextWeatherAt int64
@@ -43,7 +44,7 @@ type authState struct {
 
 func newAuthState(now int64) authState {
 	return authState{
-		takenPickups:  make(map[string]int64),
+		takenPickups:  make(map[pickupPoint]pickupTaken),
 		recentExpl:    make(map[string]int64),
 		recentSound3D: make(map[string]int64),
 		nextWeatherAt: now + 300000, // rotate weather every ~5 min real time
@@ -53,13 +54,6 @@ func newAuthState(now int64) authState {
 }
 
 func (a *authState) gc(now int64) {
-	if len(a.takenPickups) > 256 {
-		for k, t := range a.takenPickups {
-			if now-t > 15000 {
-				delete(a.takenPickups, k)
-			}
-		}
-	}
 	if len(a.recentExpl) > 128 {
 		for k, t := range a.recentExpl {
 			if now-t > 2000 {
@@ -74,19 +68,6 @@ func (a *authState) gc(now int64) {
 			}
 		}
 	}
-}
-
-// claimPickup returns true for the first player who picks up an item at (x, y)
-// with the given model within 10 seconds, rejecting simultaneous double-pickups.
-func (a *authState) claimPickup(model uint16, x, y float32, now int64) bool {
-	gx := int(math.Floor(float64(x) / 2.0))
-	gy := int(math.Floor(float64(y) / 2.0))
-	key := fmt.Sprintf("%d@%d,%d", model, gx, gy)
-	if prev, ok := a.takenPickups[key]; ok && now-prev < 10000 {
-		return false
-	}
-	a.takenPickups[key] = now
-	return true
 }
 
 // allowExplosion deduplicates chained/simultaneous explosions within 4 m / 250 ms.
@@ -213,12 +194,12 @@ func (s *server) saveSquadThreats(p *player) {
 
 func (e *entity) squadMember() bool {
 	return e.Kind == kindPed && len(e.Spawn) > 0 && e.Spawn[0] == pedSquad &&
-		(len(e.Spawn) < 6 || e.Spawn[5] != independentSurvivor)
+		(len(e.Spawn) < 6 || e.Spawn[5] == 1) && !campPlacement(e.Anchor)
 }
 
 func (s *server) adoptZombie(e *entity, load map[uint16]int) bool {
 	mode, _, _ := strings.Cut(s.mode, "_")
-	if mode != "survival" && mode != "escape" && mode != "crazy" && mode != "hold" {
+	if mode != "survival" && mode != "escape" && mode != "crazy" && mode != "hold" && mode != "versus" {
 		return false
 	}
 	if e.Kind != kindPed || e.Car != 0 || len(e.Twins) != 0 || len(e.Spawn) < 5 ||
@@ -226,6 +207,9 @@ func (s *server) adoptZombie(e *entity, load map[uint16]int) bool {
 		return false
 	}
 	pt := e.Spawn[0]
+	if isWaveMode(mode) && e.squadMember() {
+		return false
+	}
 	if pt != pedZombie {
 		// Never infer allegiance from ped type alone (camp guards and
 		// story actors share types with active enemies).
@@ -249,26 +233,7 @@ func (s *server) adoptZombie(e *entity, load map[uint16]int) bool {
 	if !ok || hp == 0 || len(e.State) <= pedStateMin {
 		return false
 	}
-	var best *player
-	var score float32
-	for _, q := range s.players {
-		if pt != pedZombie && !q.humanAI {
-			continue
-		}
-		if q.ID == e.Owner || e.adoptionTried[q.ID] || !q.canAdopt || q.specialSlots&slot != slot || !q.Ready || q.Dead || q.AFK || q.Paused ||
-			q.SpecTarget != 0 || !q.stream[e.ID] || q.Area != e.State[len(e.State)-1] ||
-			s.now-q.LastSync > 2000 || load[q.ID] >= maxStreamPeds {
-			continue
-		}
-		d := dist2(q.X, q.Y, e.X, e.Y)
-		if d > 50*50 || math.Abs(float64(q.Z-e.Z)) > 10 {
-			continue
-		}
-		cost := d + float32(load[q.ID]*32+q.Ping)
-		if best == nil || cost < score || (cost == score && q.ID < best.ID) {
-			best, score = q, cost
-		}
-	}
+	best := s.actorPeer(e, load, slot, false)
 	if best == nil {
 		return false
 	}
@@ -290,6 +255,47 @@ func (s *server) adoptZombie(e *entity, load map[uint16]int) bool {
 	s.transferOwner(e, best, 0x7F000000|e.ID, true)
 	e.adoptionTried = tried
 	return true
+}
+
+func (s *server) actorPeer(e *entity, load map[uint16]int, slot byte, temporary bool) *player {
+	var best *player
+	var score float32
+	for _, q := range s.players {
+		if (temporary && !q.sharedSeats) || (e.Spawn[0] != pedZombie && !q.humanAI) {
+			continue
+		}
+		if q.ID == e.Owner || e.adoptionTried[q.ID] || !q.canAdopt || q.specialSlots&slot != slot || !q.Ready || q.Dead || q.AFK || q.Paused ||
+			q.SpecTarget != 0 || !q.stream[e.ID] || q.Area != e.State[len(e.State)-1] ||
+			s.now-q.LastSync > 2000 || load[q.ID] >= maxStreamPeds {
+			continue
+		}
+		d := dist2(q.X, q.Y, e.X, e.Y)
+		limit := float32(50)
+		if e.Spawn[0] == pedZombie && q.sharedSeats {
+			limit = 105
+			// A paused survivor can have a whole street of roaming actors.
+			// Nearby players share this crowd, even on its far pavement.
+			if temporary && e.Spawn[4] == 0 {
+				if h := s.byID[e.Owner]; h != nil && h.Area == q.Area && dist2(h.X, h.Y, q.X, q.Y) <= 125*125 {
+					limit = min(float32(185), s.cfg.Stream)
+				}
+			}
+		}
+		height := float64(10)
+		if s.rotatingArena() && q.sharedSeats && (e.Spawn[0] == pedZombie || e.squadMember()) {
+			// A wave includes roof tops, leaping Hunters and the whole arena.
+			limit = min(float32(300), s.cfg.Stream)
+			height = 300
+		}
+		if d > limit*limit || math.Abs(float64(q.Z-e.Z)) > height {
+			continue
+		}
+		cost := d + float32(load[q.ID]*32+q.Ping)
+		if best == nil || cost < score || (cost == score && q.ID < best.ID) {
+			best, score = q, cost
+		}
+	}
+	return best
 }
 
 // allowWaveSpawn prevents multi-player wave doubling by capping excess NON-HOST
@@ -360,6 +366,7 @@ func clampWeatherForMap(mapName string, id int) uint16 {
 //   - dedup table GC
 func (s *server) authTick() {
 	s.auth.gc(s.now)
+	s.trimPickups()
 	if s.now >= s.auth.nextWeatherAt {
 		s.auth.nextWeatherAt = s.now + 300000 + int64(rand.Intn(180000))
 		s.setWeather(-1)
@@ -390,29 +397,57 @@ func (s *server) authTick() {
 				}
 			}
 		}
-		// 2. Proactively migrate vehicles owned by silent-AFK players, and in wave
-		// modes remove frozen unanchored wave NPCs/AI vehicles owned by silent-AFK
-		// players so active players don't see statue zombies on the arena.
-		var dropAfk []uint32
-		for id, e := range s.world.ents {
-			if e.isPlayer() {
-				continue
-			}
+		// 2. An observer may arrive after the owner paused, or finish
+		// loading the NPC after the first migration attempt.
+		var load map[uint16]int
+		for _, e := range s.world.ents {
 			owner := s.byID[e.Owner]
-			if owner == nil || !owner.AFK || s.now-owner.Heard <= 4000 {
-				continue
-			}
-			if isWaveMode(s.mode) && e.Anchor == 0 && (e.Kind == kindPed || (e.Kind == kindVeh && !s.vehHasPlayer(e.ID))) {
-				dropAfk = append(dropAfk, id)
-			} else if e.Kind == kindVeh {
-				s.handOff(e)
+			if owner != nil && owner.AFK && !e.isPlayer() {
+				if load == nil {
+					load = s.pedLoad()
+				}
+				s.migratePaused(owner, e, load)
 			}
 		}
-		if len(dropAfk) > 0 {
-			for _, id := range dropAfk {
-				s.world.remove(id)
+	}
+}
+
+// Keep mission scripts and the private squad attached to their real owner.
+// Regular infected must get a running task, not just a new renderer. Keep an
+// unadoptable actor damageable until a suitable simulation peer is available.
+func (s *server) migratePaused(owner *player, e *entity, load map[uint16]int) {
+	if e.isPlayer() || e.Owner != owner.ID || e.awaitingBody {
+		return
+	}
+	switch e.Kind {
+	case kindVeh:
+		if owner.Car == e.ID && owner.Seat == 0 {
+			return
+		}
+		if driver := s.seatOccupant(e.ID, 0, owner); driver != nil && driver.Ready && !driver.AFK && !driver.Paused {
+			s.handOffTo(e, driver, uint32(0x7f000000)|e.ID)
+			return
+		}
+		s.handOff(e)
+	case kindPed:
+		if s.returnScript(e) || s.lendScript(owner, e, load) {
+			return
+		}
+		if len(e.Spawn) >= 5 {
+			if e.Spawn[0] == pedSquad || e.Spawn[4] != 0 {
+				return
 			}
-			s.unstream(dropAfk)
+			if s.adoptZombie(e, load) {
+				return
+			}
+			if len(e.Twins) == 0 {
+				return
+			}
+		}
+		s.handOff(e)
+	default:
+		if len(e.Twins) > 0 {
+			s.handOff(e)
 		}
 	}
 }

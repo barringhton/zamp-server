@@ -96,7 +96,7 @@ func properModel(m uint16) bool {
 	return m >= 400 && m <= 611 || m == 1699 || m >= 15240 && m <= 15599 || m >= 18024 && m <= 18043 || m >= 19110 && m <= 19129
 }
 func (v *savedVehicle) valid() bool {
-	if v.Paintjob > 4 || !properModel(v.Model) || !v.Place.valid() || !between(v.Health, 1, 100000) || !between(v.Fuel, 0, 10000) || !between(v.EnginePower, -100000, 100000) || !between(v.CanFuel, 0, 10000) || v.Lock > 10 || v.Running&^0x50 != 0 || v.FuelSet > 1 || v.Storage > 2 || v.Hydraulics > 1 {
+	if v.Paintjob > 4 || !properModel(v.Model) || !v.Place.valid() || !between(v.Health, 1, 100000) || !between(v.Fuel, 0, 10000) || !between(v.EnginePower, -100000, 100000) || !between(v.CanFuel, 0, 10000) || v.Lock > 10 || v.Running&^0x51 != 0 || v.FuelSet > 1 || v.Storage > 2 || v.Hydraulics > 1 {
 		return false
 	}
 	var a, b, dot float32
@@ -337,7 +337,7 @@ func (s *server) linkRides(p *player, next *partySave) {
 		e := s.world.ents[v.NetID]
 		if !p.changing && e != nil && e.Kind == kindVeh && e.Model == v.Model && dist2(e.X, e.Y, v.Place.X, v.Place.Y) < 100*100 {
 			_, twin := e.Twins[p.ID]
-			if e.Owner == p.ID || twin || (e.ID == p.Car && dist2(p.X, p.Y, e.X, e.Y) < 50*50) {
+			if e.Owner == p.ID || twin || (oldKey != 0 && e.CarKey == oldKey && p.stream[e.ID]) || (e.ID == p.Car && dist2(p.X, p.Y, e.X, e.Y) < 50*50) {
 				if e.CarKey == 0 {
 					if oldKey != 0 && s.activeRide(oldKey) == nil {
 						e.CarKey = oldKey
@@ -379,7 +379,7 @@ func (s *server) rememberRide(p *player, e *entity, sample savedVehicle) {
 	if tracked && old.Health == 0 {
 		return
 	}
-	if !tracked && s.occupantExcept(e.ID, p.ID) == nil && !(p.Car == e.ID && p.ID != e.Owner) {
+	if !tracked && !s.hasGaragePeer(e, p) && s.occupantExcept(e.ID, p.ID) == nil && !(p.Car == e.ID && p.ID != e.Owner) {
 		return
 	}
 	if e.Owner != p.ID {
@@ -401,6 +401,58 @@ func (s *server) rememberRide(p *player, e *entity, sample savedVehicle) {
 	}
 	s.state.sharedCars[e.CarKey] = sample
 	s.state.dirty = true
+}
+
+// The five C_SAVE slots are personal. The other slots are temporary
+// references to vehicles occupied by this player or a follower.
+func (p *player) hasGarageCar(e *entity) bool {
+	if !p.sharedSeats || e.Kind != kindVeh || e.CarKey == 0 || !p.profile.HasParty {
+		return false
+	}
+	for i, key := range p.profile.CarKeys[:personalCars] {
+		if key == e.CarKey && p.profile.Party.Vehicles&(1<<i) != 0 && p.profile.Party.Cars[i].Model == e.Model {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *server) hasGaragePeer(e *entity, p *player) bool {
+	for _, q := range s.players {
+		if q != p && q.hasGarageCar(e) {
+			return true
+		}
+	}
+	return false
+}
+
+// A borrowed vehicle should return to a live garage when its last
+// occupant quits. Unrelated bystanders get no control of a saved car.
+func (s *server) returnLoan(e *entity, from *player) bool {
+	if e.Kind != kindVeh || e.CarKey == 0 {
+		return false
+	}
+	if h, ok := entityHealth(e.Kind, e.State); !ok || h.hp <= 0 {
+		return false
+	}
+	var heir *player
+	for _, q := range s.players {
+		if q == from || !q.Ready || q.Dead || q.changing || !q.stream[e.ID] || !q.hasGarageCar(e) {
+			continue
+		}
+		if heir == nil || (heir.AFK && !q.AFK) || (heir.AFK == q.AFK && q.ID < heir.ID) {
+			heir = q
+		}
+	}
+	if heir == nil {
+		return false
+	}
+	key := uint32(0x7F000000) | e.ID
+	if k, ok := e.Twins[heir.ID]; ok {
+		key = k
+	}
+	s.handOffTo(e, heir, key)
+	return true
 }
 
 // Retain the last position of a destroyed shared car. Another profile
@@ -556,8 +608,8 @@ func (s *server) currentRides(p *player) {
 }
 
 func (p *player) savedEntity(e *entity) bool {
-	if e.Kind == kindPed && len(e.Spawn) > 0 && e.Spawn[0] == pedSquad && (len(e.Spawn) < 6 || e.Spawn[5] != 2) {
-		return true
+	if e.squadMember() {
+		return p.profile.HasParty && p.profile.Party.Members != 0
 	}
 	if e.Kind == kindVeh && e.CarKey != 0 {
 		for _, key := range p.profile.CarKeys {
@@ -567,4 +619,34 @@ func (p *player) savedEntity(e *entity) bool {
 		}
 	}
 	return false
+}
+
+// Keep personal trunk items and the exact seats. The shared vehicle may
+// have travelled while this passenger's client was in the pause menu.
+func (s *server) savePassenger(p *player, e *entity) {
+	v := &p.profile.Party
+	n := int(v.Player.Car) - 1
+	if !p.profileReady || !p.profile.HasParty || p.changing || p.Area != 0 || n < 0 || n >= len(v.Cars) ||
+		e.CarKey == 0 || p.profile.CarKeys[n] != e.CarKey || v.Player.Seat != p.Seat || v.Cars[n].Model != e.Model {
+		return
+	}
+	old := v.Cars[n]
+	next := old
+	if driver, ok := s.driverSnapshot(e); ok {
+		next = driver
+		next.Items, next.Guns, next.Storage, next.CanFuel = old.Items, old.Guns, old.Storage, old.CanFuel
+	}
+	next.NetID = e.ID
+	next.Place.X, next.Place.Y, next.Place.Z = e.X, e.Y, e.Z
+	if next == old || !next.valid() {
+		return
+	}
+	v.Cars[n] = next
+	p.profile.X, p.profile.Y, p.profile.Z, p.profile.Saved = e.X, e.Y, e.Z, true
+	for i := range v.Crew {
+		if v.Members&(1<<i) != 0 && v.Crew[i].At.Car == v.Player.Car {
+			v.Crew[i].Place = next.Place
+		}
+	}
+	p.queueProfile()
 }

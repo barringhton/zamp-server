@@ -591,6 +591,7 @@ func TestDeathLine(t *testing.T) {
 
 func TestMatchSyncAndHostHandoff(t *testing.T) {
 	s := newServer(loadConfig("server.json"), t.TempDir())
+	s.applyMode("versus", false)
 	s.now = 10000
 	a := &player{ID: 1, Key: "a", Nick: "Player1", S: newSession()}
 	g := &player{ID: 2, Key: "g", Nick: "Guest", S: newSession()}
@@ -610,6 +611,8 @@ func TestMatchSyncAndHostHandoff(t *testing.T) {
 	w.u32(90000)
 	w.u32(3)
 	w.u32(4)
+	w.u32(13)
+	w.u32(24)
 	s.onMatch(g, w.b)
 	if s.match.Active {
 		t.Fatal("non-host updated match")
@@ -617,11 +620,15 @@ func TestMatchSyncAndHostHandoff(t *testing.T) {
 
 	// Host update is accepted and timer ticks down for late joiners.
 	s.onMatch(a, w.b)
-	if !s.match.Active || s.match.Round != 2 || s.match.ArenaX != 100 || s.match.ScoreA != 3 || s.match.ScoreB != 4 {
+	if !s.match.Active || s.match.Round != 2 || s.match.ArenaX != 100 || s.match.ScoreA != 3 || s.match.ScoreB != 4 || s.match.TotalA != 13 || s.match.TotalB != 24 {
 		t.Fatalf("unexpected match state: %+v", s.match)
 	}
 	s.now = 15000
 	r := rbuf{b: s.matchPayload()}
+	serial, _ := r.u32()
+	if serial != s.matchSerial || serial == 0 {
+		t.Fatal("missing match serial")
+	}
 	host, _ := r.u16()
 	kind, _ := r.u8()
 	_, _ = r.u8()
@@ -1438,7 +1445,7 @@ func TestLateJoinerReceivesActiveEvac(t *testing.T) {
 			if !ok2 || !ok3 || !ok4 || !ok5 {
 				t.Fatalf("malformed evEvac payload")
 			}
-			return f, ex, ey, ez, ms, true
+			return f, ex, ey, ez, ms - uint32(s.now), true
 		}
 		return 0, 0, 0, 0, 0, false
 	}
@@ -1471,7 +1478,10 @@ func TestLateJoinerReceivesActiveEvac(t *testing.T) {
 	}
 
 	// Expired evac is not sent to a later joiner.
-	s.now = 100000
+	// The deadline is absolute. After it, allow SALVAT its full
+	// boarding grace period before expiring an unreported rescue.
+	s.now = s.evacUntil + 60000
+	s.tickEvac()
 	addrC := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 41003}
 	s.onHello(addrC, header{Type: msgHello, Seq: 1}, hello("TooLate"))
 	if _, _, _, _, _, found := findEvac(s.players[addrC.String()]); found {
@@ -1479,9 +1489,21 @@ func TestLateJoinerReceivesActiveEvac(t *testing.T) {
 	}
 
 	// evEscaped clears active evac.
-	s.now = 101000
+	s.now += 1000
+	a.X, a.Y, a.Z = 123.5, -456.25, 18
 	s.onEvent(a, ev.b)
 	s.onEvent(a, []byte{evEscaped})
+	if !s.evacActive {
+		t.Fatal("escape without boarding accepted")
+	}
+	s.now = s.evacUntil
+	report := boardingEvent(evBoarding, s.evacCall, 511, a.X, a.Y, a.Z)
+	s.onEvent(a, report)
+	if !s.evacBoarding {
+		t.Fatal("valid boarding report rejected")
+	}
+	report[0] = evEscaped
+	s.onEvent(a, report)
 	if s.evacActive {
 		t.Fatal("evEscaped should clear evacActive")
 	}

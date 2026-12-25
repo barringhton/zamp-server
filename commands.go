@@ -345,32 +345,9 @@ func (s *server) command(p *player, text string) {
 			s.sysL(p, "Только для RCON", "RCON only")
 			return
 		}
-		if s.auto != 3 {
-			s.sysL(p, "/loc работает только в режиме hold", "/loc only works in hold mode")
-			return
+		if msg := s.console("loc "+strings.Join(f[1:], " "), p); msg != "" {
+			s.sys(p, msg)
 		}
-		maxLoc := holdLocCount(s.mapName)
-		if len(f) < 2 {
-			s.sysL(p,
-				fmt.Sprintf("Текущая база hold: %d (0..%d, -1 случайная)", s.holdLoc, maxLoc-1),
-				fmt.Sprintf("Current hold base: %d (0..%d, -1 random)", s.holdLoc, maxLoc-1),
-			)
-			return
-		}
-		loc, err := strconv.Atoi(f[1])
-		if err != nil || loc < -1 || loc >= maxLoc {
-			s.sysL(p, fmt.Sprintf("/loc 0..%d или -1", maxLoc-1), fmt.Sprintf("/loc 0..%d or -1", maxLoc-1))
-			return
-		}
-		if loc < 0 {
-			loc = rand.Intn(maxLoc)
-		}
-		nextBase := byte(loc)
-		s.holdNext = &nextBase
-		s.sysAllL(
-			fmt.Sprintf("Выбрана база №%d. Для перехода введите /mode %s.", nextBase, s.mode),
-			fmt.Sprintf("Base #%d selected. Use /mode %s to switch.", nextBase, s.mode),
-		)
 	case "/mode":
 		if len(f) < 2 {
 			names := make([]string, 0, len(s.cfg.Modes))
@@ -938,7 +915,11 @@ func (s *server) console(line string, from *player) string {
 			n, oldest, _ := p.S.backlog(s.now)
 			afk := ""
 			if p.AFKSince > 0 {
-				afk = fmt.Sprintf(" afk=%ds", (s.now-p.AFKSince)/1000)
+				label := "idle"
+				if p.AFK {
+					label = "paused"
+				}
+				afk = fmt.Sprintf(" %s=%ds", label, (s.now-p.AFKSince)/1000)
 			}
 			fmt.Fprintf(&b, "%d %s hp=%d ar=%d pos=%.1f,%.1f,%.1f car=%d/%d ping=%d streamed=%d lost=%d late=%d unacked=%d/%dms%s %s\n",
 				p.ID, p.Nick, p.HP, p.Armour, p.X, p.Y, p.Z, p.Car, p.Seat, p.Ping, len(p.stream), p.LostSyncs, p.LateSyncs, n, oldest, afk, p.Addr)
@@ -981,6 +962,30 @@ func (s *server) console(line string, from *player) string {
 		} else {
 			b.WriteString("not found")
 		}
+	case "loc":
+		if s.auto != 3 {
+			return tr(from, "Базу можно выбрать в Hold", "Base selection requires Hold")
+		}
+		n := holdLocCount(s.mapName)
+		if len(f) == 1 {
+			return fmt.Sprintf(tr(from, "База Hold %d (0..%d, -1 случайная)", "Hold base %d (0..%d, -1 random)"), s.holdLoc, n-1)
+		}
+		loc, err := strconv.Atoi(f[1])
+		if err != nil || loc < -1 || loc >= n {
+			return fmt.Sprintf(tr(from, "loc 0..%d или -1", "loc 0..%d or -1"), n-1)
+		}
+		if loc < 0 {
+			loc = rand.Intn(n)
+		}
+		next := byte(loc)
+		s.holdNext = &next
+		ru := fmt.Sprintf("Выбрана база №%d. Для перехода введите /mode %s.", next, s.mode)
+		en := fmt.Sprintf("Base #%d selected. Use /mode %s to switch.", next, s.mode)
+		s.sysAllL(ru, en)
+		if from != nil {
+			return ""
+		}
+		return fmt.Sprintf("base=%d, mode %s", next, s.mode)
 	case "mode":
 		if len(f) > 1 && !s.applyMode(f[1], true) {
 			b.WriteString(tr(from, "нет такого режима. ", "Unknown mode. "))
@@ -1056,8 +1061,8 @@ func (s *server) console(line string, from *player) string {
 		b.WriteString(tr(from, "Сервер выключается", "Server shutting down"))
 	default:
 		b.WriteString(tr(from,
-			"say, players, ents, kick <id>, unban <ip>, mode <имя>, time <ч> [м], weather <id|-1>, world [reset | <группа> <i> <значение>], quit",
-			"say, players, ents, kick <id>, unban <ip>, mode <name>, time <h> [m], weather <id|-1>, world [reset | <group> <i> <value>], quit"))
+			"say, players, ents, kick <id>, unban <ip>, loc [n|-1], mode <имя>, time <ч> [м], weather <id|-1>, world [reset | <группа> <i> <значение>], quit",
+			"say, players, ents, kick <id>, unban <ip>, loc [n|-1], mode <name>, time <h> [m], weather <id|-1>, world [reset | <group> <i> <value>], quit"))
 	}
 	return strings.TrimRight(b.String(), "\n")
 }

@@ -307,6 +307,9 @@ func (s *server) stateDefPayload() []byte {
 		w.u32(g.Base)
 		w.u16(g.Count)
 	}
+	// A new client can request a barrier after its last seed chunk.
+	// Older games stop parsing after the list of groups.
+	w.u8(stateSeedAck)
 	return w.b
 }
 
@@ -319,6 +322,7 @@ const (
 	stateSnapEnd   = 2
 	stateReset     = 4
 	stateSeed      = 1
+	stateSeedAck   = 8
 )
 
 func (s *server) sendState(p *player, flags byte, es []stateEntry) {
@@ -364,7 +368,7 @@ func (s *server) onState(p *player, payload []byte) {
 	r := rbuf{b: payload}
 	flags, ok1 := r.u8()
 	n, ok2 := r.u16()
-	if !ok1 || !ok2 {
+	if !ok1 || !ok2 || len(r.b) != 8*int(n) {
 		return
 	}
 	seed := flags&stateSeed != 0
@@ -392,6 +396,11 @@ func (s *server) onState(p *player, payload []byte) {
 	}
 	if len(reconcile) > 0 {
 		s.sendState(p, 0, reconcile)
+	}
+	// The reliable channel delivers every correction before this marker.
+	// Two first-time visitors may both have rolled a world during loading.
+	if seed && flags&stateSeedAck != 0 {
+		s.sendState(p, stateSeedAck, nil)
 	}
 	if len(out) == 0 {
 		return

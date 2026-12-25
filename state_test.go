@@ -88,11 +88,38 @@ func TestWorldSurvivesRestart(t *testing.T) {
 	}
 }
 
+func boardingEvent(kind byte, id uint32, model uint16, x, y, z float32) []byte {
+	w := wbuf{}
+	w.u8(kind)
+	w.u32(id)
+	w.u16(model)
+	w.f32(x)
+	w.f32(y)
+	w.f32(z)
+	return w.b
+}
+
 func TestEscapeAnnounced(t *testing.T) {
 	s := startTestServer(t)
 	a := dialBot(t, s, "Player1")
 	b := dialBot(t, s, "Guest")
-	a.rel(msgEvent, []byte{evEscaped})
+	pt := mainland[0]
+	a.announce(0, kindPed, 7, pedBlob(pt.x, pt.y, pt.z, 0, 255, 100))
+	call := wbuf{}
+	call.u8(evEvac)
+	call.f32(pt.x)
+	call.f32(pt.y)
+	call.f32(pt.z)
+	call.u32(1)
+	a.rel(msgEvent, call.b)
+	a.wait(msgEvent)
+	s.mu.Lock()
+	id := s.evacCall
+	s.mu.Unlock()
+	report := boardingEvent(evBoarding, id, 511, pt.x, pt.y, pt.z)
+	a.rel(msgEvent, report)
+	report[0] = evEscaped
+	a.rel(msgEvent, report)
 	for {
 		r := rbuf{b: b.wait(msgChat)}
 		r.u16()

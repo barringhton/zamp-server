@@ -9,6 +9,7 @@ import (
 func TestServerAuthoritySubsystems(t *testing.T) {
 	s := newServer(loadConfig("server.json"), t.TempDir())
 	s.now = 10000
+	s.applyMode("crazy", false)
 
 	// 1. Sky arena coordinates (28, 28, 2801) rejected by match controller.
 	a := &player{ID: 1, Key: "A", Nick: "Player1", S: newSession(), Ready: true, HP: 100, stream: map[uint32]bool{}, dirty: map[uint32]bool{}, lastSent: map[uint32]int64{}}
@@ -20,7 +21,7 @@ func TestServerAuthoritySubsystems(t *testing.T) {
 	sendMatch := func(x, y, z float32, round uint32) {
 		mw := wbuf{}
 		mw.u8(matchCrazy)
-		mw.u8(1)
+		mw.u8(0)
 		mw.u32(round)
 		mw.u32(0)
 		mw.f32(x)
@@ -41,7 +42,7 @@ func TestServerAuthoritySubsystems(t *testing.T) {
 	}
 
 	// 2. Wave spawn quota never throttles host, but caps excess non-host special infected in hold.
-	s.mode = "hold"
+	s.applyMode("hold", false)
 	tankSpawn := []byte{pedZombie, 0, 0, 0, 1}
 	for i := 0; i < 10; i++ {
 		if s.allowWaveSpawn(b, kindPed, tankSpawn) {
@@ -73,13 +74,25 @@ func TestServerAuthoritySubsystems(t *testing.T) {
 		t.Fatalf("expected AI Hunter helicopter NOT to be handed off in wave mode")
 	}
 
-	// 4. Anti-double-pickup: first player wins, second within 10s rejected.
-	if !s.auth.claimPickup(355, 100.2, 200.4, s.now) {
-		t.Fatalf("first pickup claim should succeed")
+	// 4. A pickup can be announced by both games. Consume both
+	// registrations, tell the paused game, and keep the adjacent piles.
+	left, _ := s.world.register(a.ID, 502, kindPickup, 355, nil, posBlob(1, 2, 3), s.now)
+	right, _ := s.world.register(b.ID, 503, kindPickup, 355, nil, posBlob(1, 2, 3), s.now)
+	near, _ := s.world.register(b.ID, 504, kindPickup, 355, nil, posBlob(1.5, 2, 3), s.now)
+	up, _ := s.world.register(b.ID, 505, kindPickup, 355, nil, posBlob(1, 2, 4), s.now)
+	b.AFK = true
+	s.takePickup(a, 355, 1, 2, 3)
+	pending := len(b.S.pending)
+	if pending == 0 || s.world.ents[left.ID] != nil || s.world.ents[right.ID] != nil ||
+		s.world.ents[near.ID] == nil || s.world.ents[up.ID] == nil {
+		t.Fatal("pickup did not remove exactly the matching placements")
 	}
-	if s.auth.claimPickup(355, 100.8, 200.1, s.now+50) {
-		t.Fatalf("simultaneous duplicate pickup claim should be rejected")
+	s.takePickup(a, 355, 1, 2, 3)
+	s.takePickup(a, 355, 80, 2, 3)
+	if len(b.S.pending) != pending {
+		t.Fatal("duplicate or distant pickup was forwarded")
 	}
+	b.AFK = false
 
 	// 5. Explosion & 3D sound deduplication + boss priority.
 	if !s.auth.allowExplosion(50, 50, s.now) {
@@ -141,20 +154,21 @@ func TestServerAuthoritySubsystems(t *testing.T) {
 		t.Fatalf("expected holdLoc to change after resetMatch, stayed %d", prevLoc)
 	}
 
-	// 10. AFK host migration & frozen wave-mob cleanup in authTick().
+	// 10. A paused host must hand the live wave to its nearby peer.
 	s.host = a.ID
 	a.AFK = true
 	a.Heard = s.now - 6000
 	b.AFK, b.Dead, b.Ready, b.X, b.Y = false, false, true, 100, 200
-	frozenZ, _ := s.world.register(a.ID, 777, kindPed, 100, []byte{pedZombie}, pedBlob(10, 10, 5, 0, 0, 100), s.now)
+	b.canAdopt, b.LastSync = true, s.now
+	frozenZ, _ := s.world.register(a.ID, 777, kindPed, 100, []byte{pedZombie, 0, 0, 0, 0}, append(pedBlob(102, 202, 5, 0, 255, 100), 0), s.now)
 	b.stream[frozenZ.ID] = true
 	s.auth.lastOwnerAt = s.now - 3000
 	s.authTick()
 	if s.host != b.ID {
 		t.Fatalf("expected AFK host %d to migrate to active %d, got %d", a.ID, b.ID, s.host)
 	}
-	if s.world.ents[frozenZ.ID] != nil {
-		t.Fatalf("expected frozen wave zombie owned by silent-AFK player to be removed")
+	if s.world.ents[frozenZ.ID] != frozenZ || frozenZ.Owner != b.ID || !frozenZ.inherited {
+		t.Fatal("paused host lost a live wave zombie")
 	}
 }
 

@@ -5,21 +5,24 @@ import "encoding/binary"
 // An entity lives in exactly one game (its owner). Everyone else streams a
 // copy. The server keeps the newest state blob and decides who sees what.
 type entity struct {
-	threat  squadThreat
-	ID      uint32
-	Owner   uint16
-	Key     uint32 // owner-local key
-	Kind    byte
-	Model   uint16
-	Spawn   []byte
-	State   []byte
-	StateAt int64 // server time of the newest sample
-	SyncSeq uint16
-	HaveSeq bool
-	X, Y, Z float32
-	Car     uint32 // vehicle netId for kindPed (0 if on foot)
-	CarKey  uint64 // assigned by the server when a garage snapshot first references this car
-	Trailer uint32 // attached trailer netId for kindVeh (0 if none)
+	threat       squadThreat
+	ID           uint32
+	Owner        uint16
+	Key          uint32 // owner-local key
+	Kind         byte
+	Model        uint16
+	Spawn        []byte
+	State        []byte
+	StateAt      int64 // server time of the newest sample
+	SyncSeq      uint16
+	HaveSeq      bool
+	pausedHP     *pausedHealth
+	script       *pausedScript
+	awaitingBody bool // ignore the original client's pre-return frames until CLAIM
+	X, Y, Z      float32
+	Car          uint32 // vehicle netId for kindPed (0 if on foot)
+	CarKey       uint64 // assigned by the server when a garage snapshot first references this car
+	Trailer      uint32 // attached trailer netId for kindVeh (0 if none)
 	// Anchor is non-zero for an entity placed in the world, by a script or
 	// a car generator: a trader, a parked car. Every game runs the same
 	// scripts on the same shared world, so each places its own one there.
@@ -31,6 +34,7 @@ type entity struct {
 	Twins  map[uint16]uint32 // player id -> that game's key for its twin
 	// Non-nil only until the new zombie owner confirms its local handle.
 	adoptionTried map[uint16]bool
+	inherited     bool
 }
 
 func (e *entity) isPlayer() bool { return e.ID < firstWorldID }
@@ -56,14 +60,23 @@ const (
 	twinRangeCar = 15
 )
 
+// The ten guards in a camp keep their slot when they run to an alarm.
+// A slot in a different camp, even with the same model, is a different NPC.
+func campPlacement(anchor uint32) bool {
+	const first = 0x5D7800
+	return anchor >= first && anchor < first+16*camps && anchor%16 < 10
+}
+
 // twinOf finds the placed entity another game announced at this spot that
 // owner has no twin of yet, nearest first. If skip is non-nil, entities for
 // which skip returns true are ignored.
-func (w *world) twinOf(owner uint16, kind byte, model uint16, x, y, z float32, skip func(*entity) bool) *entity {
+func (w *world) twinOf(owner uint16, kind byte, model uint16, anchor uint32, x, y, z float32, skip func(*entity) bool) *entity {
 	var best *entity
 	bestD := float32(twinRange * twinRange)
 	if kind == kindVeh {
 		bestD = twinRangeCar * twinRangeCar
+	} else if kind == kindObject {
+		bestD = 0.25 * 0.25
 	}
 	for _, e := range w.ents {
 		if e.Anchor == 0 || e.CarKey != 0 || e.Owner == owner || e.Kind != kind || e.Model != model {
@@ -75,7 +88,13 @@ func (w *world) twinOf(owner uint16, kind byte, model uint16, x, y, z float32, s
 		if _, ok := e.Twins[owner]; ok {
 			continue
 		}
-		if dz := e.Z - z; dz > 3 || dz < -3 {
+		if kind == kindPed && campPlacement(anchor) && campPlacement(e.Anchor) {
+			if anchor == e.Anchor && dist2(e.X, e.Y, x, y) < 185*185 && e.Z-z < 40 && z-e.Z < 40 {
+				return e
+			}
+			continue
+		}
+		if dz := e.Z - z; dz > 3 || dz < -3 || kind == kindObject && (dz > 0.25 || dz < -0.25) {
 			continue
 		}
 		if d := dist2(e.X, e.Y, x, y); d < bestD {
@@ -98,6 +117,7 @@ func (w *world) register(owner uint16, key uint32, kind byte, model uint16, spaw
 			replaced := e.Kind != kind || e.Model != model || string(e.Spawn) != string(spawn)
 			if e.Model != model || e.Kind != kind {
 				e.CarKey = 0
+				e.pausedHP = nil
 			}
 			e.Kind, e.Model, e.Spawn = kind, model, spawn
 			w.setState(e, state, now)
@@ -128,6 +148,9 @@ func (w *world) register(owner uint16, key uint32, kind byte, model uint16, spaw
 }
 
 func (w *world) setState(e *entity, state []byte, now int64) {
+	if e.pausedHP != nil {
+		state = e.reconcileHealth(state)
+	}
 	if x, y, z, ok := blobPos(state); ok {
 		e.X, e.Y, e.Z = x, y, z
 		e.State = state
@@ -152,6 +175,7 @@ func (w *world) remove(id uint32) *entity {
 	if w.byKey[ownerKey(e.Owner, e.Key)] == id {
 		delete(w.byKey, ownerKey(e.Owner, e.Key))
 	}
+	e.clearScript()
 	delete(w.ents, id)
 	return e
 }
@@ -189,6 +213,7 @@ func (w *world) owned(owner uint16) []uint32 {
 
 func (w *world) transfer(e *entity, owner uint16, key uint32) {
 	e.adoptionTried = nil
+	e.awaitingBody = false
 	if w.byKey[ownerKey(e.Owner, e.Key)] == e.ID {
 		delete(w.byKey, ownerKey(e.Owner, e.Key))
 	}

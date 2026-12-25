@@ -168,6 +168,12 @@ func TestSquadThreatLifecycle(t *testing.T) {
 			} else {
 				s.onEvent(a, []byte{evDeath, 0, 0, 0, 0, 0})
 			}
+			if isWaveMode(tc.mode) {
+				if s.world.ents[e.ID] != nil || e.threat.id != 0 {
+					t.Fatal("native respawn kept the old squad or its target")
+				}
+				return
+			}
 			if e.Owner != 3 || e.threat.id != tc.want || e.squadMember() {
 				t.Fatalf("owner=%d target=%d", e.Owner, e.threat.id)
 			}

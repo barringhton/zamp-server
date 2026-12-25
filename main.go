@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,7 +18,7 @@ import (
 )
 
 const protoVersion = 4
-const serverVersion = "v1.1.0"
+const serverVersion = "v1.1.2"
 
 type modeDef struct {
 	Map string `json:"map"`
@@ -149,11 +150,23 @@ type player struct {
 	Armour         byte
 	Car            uint32
 	Seat           byte
+	sharedSeats    bool
+	zoneLeader     uint16
+	zoneKnown      bool
+	zoneFlags      byte
+	lent           map[uint32]*entity
+	seats          seatControl
+	strike         versusStrike
 	Area           byte
 	Dead           bool
 	AFK            bool
 	AFKSince       int64
 	Paused         bool
+	pauseSeq       uint16
+	havePauseSeq   bool
+	pingSeq        uint16
+	havePingSeq    bool
+	pauseHint      int64
 	Idle           bool
 	LastSync       int64
 	Ping           int
@@ -178,18 +191,25 @@ type player struct {
 	// older than the state already held
 	LostSyncs, LateSyncs int
 
-	stream      map[uint32]bool
-	dirty       map[uint32]bool
-	lastSent    map[uint32]int64
-	needRefresh bool
-	resumeSync  bool // refresh already-streamed entities when focus returns
+	stream       map[uint32]bool
+	dirty        map[uint32]bool
+	lastSent     map[uint32]int64
+	needRefresh  bool
+	resumeSync   bool // refresh already-streamed entities when focus returns
+	rebuildWorld bool // the previous GTA actor pool was discarded on death
 
 	// server-authoritative timing & per-receiver event rate limits
 	JoinedAt         int64
 	SpawnShieldUntil int64
 	rxPlayerShot     rateBucket
 	rxNpcShot        rateBucket
+	rxPickup         rateBucket
 	rxExpl           rateBucket
+	gateRate         rateBucket
+	gateSeen         map[gateKey]bool
+	fxRate, fireRate rateBucket
+	fireStamp        int64
+	flying           map[uint16]flight
 	rxSound3D        rateBucket
 	rxBoss, rxNear   rateBucket
 	canAdopt         bool
@@ -205,6 +225,8 @@ type server struct {
 	players  map[string]*player
 	byID     map[uint16]*player
 	world    *world
+	gates    map[gateKey]*gateState
+	bikeBags map[uint32]uint32 // accessory kept with a ridden loan after its creator leaves
 	mode     string
 	mapName  string
 	auto     int
@@ -232,6 +254,7 @@ type server struct {
 	inv          *invStore
 	match        matchState
 	matchSerial  uint32
+	matchEpoch   uint32
 	netem        *netem
 	evacActive   bool
 	evacBoarding bool
@@ -316,6 +339,11 @@ func (s *server) applyMode(name string, announce bool) bool {
 		def = modeDef{Map: "sa", ID: 1}
 	}
 	prevMode, prevMap := s.mode, s.mapName
+	s.gates = nil
+	s.bikeBags = nil
+	for _, p := range s.players {
+		p.gateSeen, p.flying, p.fireStamp = nil, nil, 0
+	}
 	s.mode = name
 	s.mapName = def.Map
 	if s.mapName == "" {
@@ -349,6 +377,7 @@ func (s *server) applyMode(name string, announce bool) bool {
 		// return minutes later and still hold the previous map in memory.
 		s.host = 0
 		s.world = newWorld()
+		clear(s.auth.takenPickups)
 		for _, p := range s.players {
 			if !p.changing {
 				p.changing, p.wasReady, p.Ready = true, p.Ready, false
@@ -483,6 +512,8 @@ func (s *server) dispatch(p *player, seq uint16, typ byte, payload []byte) {
 		return
 	}
 	switch typ {
+	case msgSeat:
+		s.onSeat(p, payload)
 	case msgMeet:
 		s.onMeet(p, payload)
 	case msgParty:
@@ -498,15 +529,27 @@ func (s *server) dispatch(p *player, seq uint16, typ byte, payload []byte) {
 		r := rbuf{b: payload}
 		t, _ := r.u32()
 		ping, _ := r.u16()
-		p.Ping = int(ping)
-		if flags, ok := r.u8(); ok {
-			p.Paused = flags&1 != 0
+		if flags, ok := r.u8(); ok && (!p.havePingSeq || seqDelta(seq, p.pingSeq) > 0) {
+			p.pingSeq, p.havePingSeq = seq, true
+			p.Ping = min(int(ping), 5000)
 			p.Idle = flags&2 != 0
+			if !p.havePauseSeq || seqDelta(seq, p.pauseSeq) > 0 {
+				p.Paused = flags&1 != 0
+				p.pauseSeq, p.havePauseSeq = seq, true
+				if p.Ready && p.Paused {
+					s.setAFK(p, true)
+				}
+			}
 			p.canAdopt = flags&4 != 0
 			p.specialSlots = (flags >> 3) & 15
 			// Previous lab clients sent 0..7 free slots and auto-recruited.
 			capability, _ := r.u8()
 			p.humanAI = capability == 0x80
+			if hint, ok := r.u8(); ok && hint == 1 && p.Ready && !p.Paused && !p.AFK && p.pauseSeq == seq {
+				// Fullscreen GTA sometimes suspends Present altogether on Alt-Tab.
+				// Defer migration briefly in case this client runs in the background.
+				p.pauseHint = s.now + 300
+			}
 		}
 		w := wbuf{}
 		w.u32(t)
@@ -522,11 +565,20 @@ func (s *server) dispatch(p *player, seq uint16, typ byte, payload []byte) {
 		s.onChat(p, payload)
 	case msgClaim:
 		s.onClaim(p, payload)
+	case msgAir:
+		s.onAir(p, payload)
 	case msgTake:
 		s.onTake(p, payload)
 	case msgHit:
 		s.onHit(p, payload)
 	case msgEvent:
+		if len(payload) > 0 && payload[0] == evDeath {
+			// A late position from the previous life must not resurrect the
+			// host during the restart, even if the final pose was lost.
+			if e := s.world.ents[uint32(p.ID)]; e != nil && (!e.HaveSeq || seqDelta(seq, e.SyncSeq) > 0) {
+				e.SyncSeq, e.HaveSeq = seq, true
+			}
+		}
 		s.onEvent(p, payload)
 	case msgStatus:
 		if len(payload) >= 3 {
@@ -695,6 +747,7 @@ func (s *server) onHello(addr *net.UDPAddr, h header, payload []byte) {
 		Color: nickColor(nick), HP: 100,
 		stream: make(map[uint32]bool), dirty: make(map[uint32]bool), lastSent: make(map[uint32]int64),
 	}
+	p.sharedSeats = len(r.b) == 1 && r.b[0] == 1
 	p.playMode = s.auto
 	if s.auto == 4 {
 		p.versusSide = s.versusAssignment()
@@ -712,6 +765,11 @@ func (s *server) onHello(addr *net.UDPAddr, h header, payload []byte) {
 	}
 	fmt.Printf("+ %s (%s) id=%d\n", nick, addr, id)
 	s.sendRel(p, msgWelcome, s.welcomePayload(p))
+	if p.sharedSeats {
+		s.sendRel(p, msgSeat, []byte{seatsAvailable})
+		s.preparePopulation(p)
+		s.sendTakenPickups(p)
+	}
 	// The profile can release the native spawn gate immediately. Send
 	// the current arena first, even if the world snapshot takes many packets.
 	s.sendMatch(p)
@@ -733,7 +791,7 @@ func (s *server) onHello(addr *net.UDPAddr, h header, payload []byte) {
 			s.sendRel(o, msgJoin, joinPayload(p))
 			s.sendRel(p, msgJoin, joinPayload(o))
 			if o.AFKSince > 0 {
-				s.sendRel(p, msgAfk, afkPayload(o.ID, true, o.AFKSince))
+				s.sendRel(p, msgAfk, afkPayload(o.ID, true, o.AFKSince, o.AFK))
 			}
 		}
 	}
@@ -822,7 +880,7 @@ func joinPayload(p *player) []byte {
 	return w.b
 }
 
-func afkPayload(id uint16, afk bool, since int64) []byte {
+func afkPayload(id uint16, afk bool, since int64, paused bool) []byte {
 	w := wbuf{}
 	w.u16(id)
 	if afk {
@@ -832,6 +890,11 @@ func afkPayload(id uint16, afk bool, since int64) []byte {
 		w.u8(0)
 		w.u32(0)
 	}
+	if paused {
+		w.u8(1)
+	} else {
+		w.u8(0)
+	}
 	return w.b
 }
 
@@ -839,12 +902,13 @@ func (s *server) setAFK(p *player, afk bool) {
 	// Standing still (or reading the chat) is visible on the name tag.
 	// Only a stopped simulation can halt the clock or migrate its NPCs.
 	away := afk || p.Idle
-	if away != (p.AFKSince > 0) {
+	changed := away != (p.AFKSince > 0) || p.AFK != afk
+	if changed {
 		p.AFKSince = 0
 		if away {
 			p.AFKSince = max(int64(1), s.now)
 		}
-		payload := afkPayload(p.ID, away, p.AFKSince)
+		payload := afkPayload(p.ID, away, p.AFKSince, afk)
 		for _, o := range s.players {
 			s.sendRel(o, msgAfk, payload)
 		}
@@ -855,35 +919,19 @@ func (s *server) setAFK(p *player, afk bool) {
 	p.AFK = afk
 	if !afk {
 		p.needRefresh, p.resumeSync = true, true
+		s.resumeScripts(p)
 		if h := s.byID[s.host]; h != nil && h.AFK && p.Ready && !p.Dead {
 			s.host = p.ID
 			s.broadcastMatch(nil)
 		}
 		return
 	}
-	// Hand off owned enemies, zombies and unoccupied vehicles to nearby active players so
-	// nothing freezes around an Alt-Tabbed / AFK player. Keep the player's own squadmates
-	// (pedSquad = 26) bound to their owner's PLAYER_GROUP so they never turn hostile or
-	// shoot teammates when handed off.
+	p.seats.enter = 0
+	p.zoneLeader = 0
 	load := s.pedLoad()
 	for _, id := range s.world.owned(p.ID) {
-		e := s.world.ents[id]
-		if e == nil || e.isPlayer() {
-			continue
-		}
-		if e.Kind == kindVeh && p.Car == id && p.Seat == 0 {
-			// A paused driver still owns the physics of this car. Otherwise
-			// an observer could displace it and make the driver snap back.
-			continue
-		}
-		if e.Kind == kindPed && len(e.Spawn) >= 1 && e.Spawn[0] == pedSquad {
-			continue
-		}
-		if e.Kind == kindPed && len(e.Spawn) >= 5 && e.Spawn[4] != 0 {
-			continue // Pausing does not end the original special's SCM thread.
-		}
-		if !s.adoptZombie(e, load) {
-			s.handOff(e)
+		if e := s.world.ents[id]; e != nil {
+			s.migratePaused(p, e, load)
 		}
 	}
 	if s.host == p.ID {
@@ -971,6 +1019,18 @@ func (s *server) onChat(p *player, payload []byte) {
 
 // --- entities ---------------------------------------------------------------
 
+// An object can arrive before its parent, or a full wave may briefly
+// lack room for a new ped. A zero id releases only this pending NEW.
+func (s *server) bindLater(p *player, key uint32) {
+	if !p.sharedSeats {
+		return
+	}
+	w := wbuf{}
+	w.u32(key)
+	w.u32(0)
+	s.sendRel(p, msgBind, w.b)
+}
+
 func (s *server) onNew(p *player, payload []byte) {
 	r := rbuf{b: payload}
 	key, ok1 := r.u32()
@@ -984,12 +1044,60 @@ func (s *server) onNew(p *player, payload []byte) {
 	if _, _, _, ok := blobPos(state); !ok {
 		return
 	}
+	if key == 0 && s.arenaLife(p) && arenaTransit(state) {
+		// Keep the previous binding and its skin until placement is done.
+		s.bindLater(p, key)
+		return
+	}
 	if key == 0 && kind != kindPed {
 		return
 	}
 	anchor, _ := r.u32()
-	if key == 0 {
+	if s.auto == 5 && (kind == kindVeh && model == 425 || kind == kindPed && len(spawn) > 0 && spawn[0] == 27) {
+		// A_HUNT pilots and aircraft belong to their arena script, never
+		// to a permanent map placement that another game can inherit.
 		anchor = 0
+	}
+	if kind == kindObject {
+		if !s.validObject(p, model, state) {
+			s.bindLater(p, key)
+			return
+		}
+		if objectParent(state) != 0 {
+			anchor = 0
+		}
+	}
+	if kind == kindPickup {
+		anchor = 0
+		x, y, z, _ := blobPos(state)
+		if _, ok := s.auth.takenPickups[pickupAt(model, x, y, z)]; ok {
+			// The client has not received a binding for this NEW yet.
+			s.tellTaken(p, 0, key, 0)
+			return
+		}
+	}
+	if key == 0 {
+		state = s.acceptSeat(p, state)
+		anchor = 0
+	}
+	if key != 0 && kind == kindPed {
+		// Infected and personal NPCs are never shared placements. An
+		// overlapping spawn with a matching skin must not merge two teams.
+		if len(spawn) >= 1 && (spawn[0] == pedZombie || spawn[0] == pedSquad && len(spawn) >= 6 && spawn[5] != 0) {
+			anchor = 0
+		}
+		// In-flight re-announces may arrive after a pause or the return of
+		// the script. They must not register the same GTA body a second time.
+		if len(p.lent) != 0 && p.lent[key] != nil {
+			return
+		}
+		if bound := s.world.ents[s.world.byKey[ownerKey(p.ID, key)]]; bound != nil && (bound.awaitingBody || bound.script != nil) {
+			w := wbuf{}
+			w.u32(key)
+			w.u32(bound.ID)
+			s.sendRel(p, msgBind, w.b)
+			return
+		}
 	}
 	var a *entity
 	var carKey uint64
@@ -1005,10 +1113,10 @@ func (s *server) onNew(p *player, payload []byte) {
 			anchor = 0
 		}
 	}
-	if anchor != 0 {
+	if anchor != 0 && s.world.byKey[ownerKey(p.ID, key)] == 0 {
 		x, y, z, _ := blobPos(state)
-		a = s.world.twinOf(p.ID, kind, model, x, y, z, func(e *entity) bool {
-			return e.Kind == kindVeh && s.vehHasPlayer(e.ID)
+		a = s.world.twinOf(p.ID, kind, model, anchor, x, y, z, func(e *entity) bool {
+			return e.Kind == kindVeh && s.vehHasPlayer(e.ID) || e.Kind == kindObject && !samePlacement(e.State, state)
 		})
 	}
 	if a != nil {
@@ -1026,28 +1134,36 @@ func (s *server) onNew(p *player, payload []byte) {
 		}
 		return
 	}
-	if key != 0 && anchor == 0 && !s.allowWaveSpawn(p, kind, spawn) {
+	if key != 0 && anchor == 0 && s.world.byKey[ownerKey(p.ID, key)] == 0 && !s.allowWaveSpawn(p, kind, spawn) {
+		s.bindLater(p, key)
 		return
 	}
+	reclaim := kind == kindObject && s.reclaimBags(p, key, model, state)
 	e, replaced := s.world.register(p.ID, key, kind, model, spawn, state, s.now)
+	replaced = replaced || reclaim
 	if carKey != 0 {
 		e.CarKey = carKey
 	}
 	if replaced || key == 0 {
 		e.HaveSeq = false
 	}
-	if anchor != 0 {
-		e.Anchor = anchor
-	}
+	e.Anchor = anchor
 	w := wbuf{}
 	w.u32(key)
 	w.u32(e.ID)
 	s.sendRel(p, msgBind, w.b)
 	if key == 0 {
+		joining := !p.Ready
 		s.notePlayer(p, state)
 		p.Ready = true
+		if joining && !p.resumeSync {
+			s.refreshGates(p)
+		}
 		p.LastSync = s.now
 		p.needRefresh = true
+		if (joining || !p.zoneKnown) && p.sharedSeats {
+			s.updatePopulation()
+		}
 	}
 	for _, o := range s.players {
 		if o == p {
@@ -1094,6 +1210,9 @@ func (s *server) notePlayer(p *player, state []byte) {
 		wasDead := p.Dead
 		p.Dead = state[pedStateFlags]&pedFlagDead != 0
 		if wasDead && !p.Dead {
+			// The old owner can have ignored NEW for an actor it still
+			// controlled when it died. SYNC alone cannot recreate it.
+			p.rebuildWorld, p.resumeSync, p.needRefresh = true, true, true
 			if s.now+4000 > p.SpawnShieldUntil {
 				p.SpawnShieldUntil = s.now + 4000
 			}
@@ -1108,12 +1227,17 @@ func (s *server) notePlayer(p *player, state []byte) {
 }
 
 func (s *server) onSync(p *player, seq uint16, payload []byte) {
+	// SYNC is unordered. A late position from before Esc must neither
+	// grant a second life to a frozen entity nor cancel the pause.
+	if p.Paused && p.havePauseSeq && seqDelta(seq, p.pauseSeq) <= 0 {
+		return
+	}
 	r := rbuf{b: payload}
 	t, ok := r.u32()
 	if !ok {
 		return
 	}
-	at := int64(t)
+	at := s.now + int64(int32(t-uint32(s.now)))
 	if at > s.now+50 {
 		at = s.now + 50
 	} else if at < s.now-2000 {
@@ -1137,7 +1261,10 @@ func (s *server) onSync(p *player, seq uint16, payload []byte) {
 			}
 			continue
 		}
-		if e.HaveSeq && seqDelta(seq, e.SyncSeq) < 0 {
+		if e.awaitingBody || e.Kind == kindPed && len(state) < pedStateMin || e.Kind == kindVeh && len(state) < vehStateMin {
+			continue
+		}
+		if e.HaveSeq && seqDelta(seq, e.SyncSeq) <= 0 {
 			if id == uint32(p.ID) {
 				p.LateSyncs++
 			}
@@ -1155,14 +1282,40 @@ func (s *server) onSync(p *player, seq uint16, payload []byte) {
 			// client clock calibration: keep timestamps monotonic instead of dropping.
 			sampleAt = e.StateAt + 1
 		}
+		if _, _, _, ok := blobPos(state); !ok {
+			continue
+		}
+		if id == uint32(p.ID) && s.arenaLife(p) && arenaTransit(state) {
+			continue
+		}
+		if e.Kind == kindObject && !s.validObject(p, e.Model, state) {
+			continue
+		}
+		if id == uint32(p.ID) {
+			state = s.acceptSeat(p, state)
+		}
+		var road []byte
+		if e.Kind == kindVeh && n == 1 && len(r.b) > 0 {
+			road = driverRoad(p, e, sampleAt, state, r.b)
+		}
 		e.SyncSeq, e.HaveSeq = seq, true
 		s.world.setState(e, state, sampleAt)
+		if road != nil {
+			s.shareRoad(e, road)
+		}
 		if e.CarKey != 0 {
 			s.rememberWreck(e)
 		}
 		if id == uint32(p.ID) {
 			p.LastSync = s.now
-			p.Paused = false
+			if !p.havePauseSeq || seqDelta(seq, p.pauseSeq) > 0 {
+				p.Paused = false
+				p.pauseHint = 0
+				p.pauseSeq, p.havePauseSeq = seq, true
+				if p.AFK {
+					s.setAFK(p, false)
+				}
+			}
 			ox, oy, oz := p.X, p.Y, p.Z
 			s.notePlayer(p, state)
 			if p.Ready {
@@ -1202,6 +1355,13 @@ func (s *server) onDel(p *player, payload []byte) {
 			continue
 		}
 		if e.Owner != p.ID {
+			if e.script != nil && e.script.home == p {
+				if e.squadMember() {
+					s.retireGuard(e)
+				} else {
+					e.clearScript()
+				}
+			}
 			// a game that showed its own entity as this one's twin let go of it
 			delete(e.Twins, p.ID)
 			continue
@@ -1216,6 +1376,9 @@ func (s *server) onDel(p *player, payload []byte) {
 				continue
 			}
 		}
+		if s.returnScript(e) {
+			continue
+		}
 		// DEL before CLAIM means the selected peer never had a usable copy.
 		// After CLAIM a DEL is a genuine despawn and must not resurrect it.
 		if e.adoptionTried != nil {
@@ -1226,7 +1389,7 @@ func (s *server) onDel(p *player, payload []byte) {
 				continue
 			}
 		}
-		if len(e.Twins) > 0 && s.handOff(e) {
+		if s.returnLoan(e, p) || len(e.Twins) > 0 && s.handOff(e) {
 			continue
 		}
 		s.world.remove(id)
@@ -1250,6 +1413,7 @@ func (s *server) handOffTo(e *entity, heir *player, key uint32) {
 func (s *server) transferOwner(e *entity, heir *player, key uint32, resume bool) {
 	old := e.Owner
 	s.world.transfer(e, heir.ID, key)
+	e.inherited = resume
 	oldP := s.byID[old]
 	if oldP != nil && oldP != heir && oldP.AFK {
 		oldP.stream[e.ID] = true
@@ -1266,9 +1430,20 @@ func (s *server) transferOwner(e *entity, heir *player, key uint32, resume bool)
 		w.u8(1)
 		w.u8(e.Spawn[4])
 		w.u8(e.Spawn[0])
-		if e.Spawn[0] == pedSquad && e.threat.until > s.now {
-			w.u16(e.threat.id)
-			w.u16(uint16(e.threat.until - s.now))
+		if e.Spawn[0] == pedSquad {
+			if e.threat.until > s.now {
+				w.u16(e.threat.id)
+				w.u16(uint16(e.threat.until - s.now))
+			} else if heir.sharedSeats {
+				w.u16(0)
+				w.u16(0)
+			}
+		}
+		// Transfer the current health even if the last movement packet was lost.
+		if heir.sharedSeats {
+			hp, ar, _ := pedHealth(e.State)
+			w.u16(hp)
+			w.u8(ar)
 		}
 	}
 	// A paused passenger may have missed every movement packet since
@@ -1298,6 +1473,10 @@ func (s *server) handOff(e *entity) bool {
 		if hp, _, ok := pedHealth(e.State); ok && hp == 0 {
 			return false
 		}
+		// A ZOMBSYS ped without a twin needs AI adoption, never raw handoff.
+		if len(e.Twins) == 0 && len(e.Spawn) >= 5 && e.Spawn[0] == pedZombie {
+			return false
+		}
 		// In wave modes (hold/crazy/versus), drop unanchored transient wave mobs cleanly
 		// instead of handing them off (avoids orphaned ped_bkp threads & AI pile-ups).
 		if e.Anchor == 0 && isWaveMode(s.mode) {
@@ -1316,7 +1495,7 @@ func (s *server) handOff(e *entity) bool {
 	if len(e.Twins) > 0 {
 		id, k, ok := s.world.heir(e, func(pid uint16) (float32, float32, bool) {
 			q := s.byID[pid]
-			if q == nil || pid == old || q.AFK || q.Dead {
+			if q == nil || pid == old || q.AFK || q.Paused || q.Dead || q.SpecTarget != 0 {
 				return 0, 0, false
 			}
 			return q.X, q.Y, true
@@ -1329,7 +1508,7 @@ func (s *server) handOff(e *entity) bool {
 		maxR := s.cfg.Stream + 50
 		bestScore := maxR*maxR + 1e6
 		for _, q := range s.players {
-			if q.ID == old || q.AFK || q.Dead || !q.stream[e.ID] {
+			if q.ID == old || q.AFK || q.Paused || q.Dead || q.SpecTarget != 0 || !q.stream[e.ID] {
 				continue
 			}
 			d := dist2(q.X, q.Y, e.X, e.Y)
@@ -1357,6 +1536,17 @@ func (s *server) handOff(e *entity) bool {
 func (s *server) unstream(ids []uint32) {
 	if len(ids) == 0 {
 		return
+	}
+	if len(s.bikeBags) != 0 {
+		for _, id := range ids {
+			if child, ok := s.bikeBags[id]; ok {
+				delete(s.bikeBags, id)
+				if e := s.world.ents[child]; e != nil && e.Owner == 0 {
+					s.world.remove(child)
+					ids = append(ids, child)
+				}
+			}
+		}
 	}
 	for _, o := range s.players {
 		var mine []uint32
@@ -1427,6 +1617,11 @@ func (s *server) wants(p *player, e *entity, have bool) bool {
 	if e.Owner == p.ID || !p.Ready {
 		return false
 	}
+	// The garage needs a live handle to the same body while another
+	// player drives it, even outside the ordinary stream radius.
+	if p.Car == e.ID || p.hasGarageCar(e) || (e.script != nil && e.script.home == p) {
+		return true
+	}
 	if e.isPlayer() {
 		if owner := s.byID[uint16(e.ID)]; owner != nil && owner.SpecTarget != 0 {
 			return false
@@ -1438,7 +1633,22 @@ func (s *server) wants(p *player, e *entity, have bool) bool {
 		r += 40
 	}
 	// Trailer lookup scans the world. Only the 50m fringe needs it.
-	d := dist2(p.X, p.Y, e.X, e.Y)
+	x, y := e.X, e.Y
+	if e.Kind == kindObject {
+		if to := objectParent(e.State); to != 0 {
+			parent := s.world.ents[to]
+			if parent == nil {
+				return false
+			}
+			x, y = parent.X, parent.Y
+		}
+	}
+	if e.Kind == kindPed && e.Car != 0 {
+		if ride := s.world.ents[e.Car]; ride != nil && ride.Kind == kindVeh {
+			x, y = ride.X, ride.Y
+		}
+	}
+	d := dist2(p.X, p.Y, x, y)
 	return d <= r*r || (d <= (r+50)*(r+50) && (s.vehNeedsMargin(p, e) || s.pedNeedsMargin(p, e)))
 }
 
@@ -1465,7 +1675,7 @@ func (s *server) refreshStreams(p *player) {
 		if !s.wants(p, e, have) {
 			continue
 		}
-		if e.isPlayer() || (e.Kind == kindVeh && vehOcc[id]) || (e.Kind == kindPed && e.Car != 0 && vehOcc[e.Car]) {
+		if e.isPlayer() || p.hasGarageCar(e) || (e.script != nil && e.script.home == p) || (e.Kind == kindVeh && vehOcc[id]) || (e.Kind == kindPed && e.Car != 0 && vehOcc[e.Car]) {
 			want[id] = true
 			continue
 		}
@@ -1512,6 +1722,12 @@ func (s *server) refreshStreams(p *player) {
 	}
 	if len(objCands) > maxStreamObj {
 		sort.Slice(objCands, func(i, j int) bool {
+			a, b := objCands[i], objCands[j]
+			carriedA := a.Kind == kindObject && objectParent(a.State) != 0
+			carriedB := b.Kind == kindObject && objectParent(b.State) != 0
+			if carriedA != carriedB {
+				return carriedA
+			}
 			return dist2(p.X, p.Y, objCands[i].X, objCands[i].Y) < dist2(p.X, p.Y, objCands[j].X, objCands[j].Y)
 		})
 		objCands = objCands[:maxStreamObj]
@@ -1537,14 +1753,18 @@ func (s *server) refreshStreams(p *player) {
 		// During a long pause the socket can lose the final movement of
 		// another player who has since gone idle. Refresh existing copies
 		// too, even when neither player has crossed a stream boundary.
-		p.resumeSync = false
+		rebuild := p.rebuildWorld
+		p.resumeSync, p.rebuildWorld = false, false
+		s.refreshGates(p)
 		s.sendGroup(p)
 		for id := range p.stream {
 			if e := s.world.ents[id]; e != nil && len(e.State) != 0 {
-				if e.isPlayer() || vehOcc[id] {
-					s.sendRel(p, msgNew, newPayload(e, s.now))
+				if rebuild || e.isPlayer() || vehOcc[id] {
+					s.sendResume(p, e)
 					delete(p.dirty, id)
-				} else if p.lastSent[id] < e.StateAt {
+				} else {
+					// The paused client discards transient snapshots even if it
+					// still ACKs control messages. lastSent is not a receipt.
 					p.dirty[id] = true
 				}
 			}
@@ -1686,7 +1906,14 @@ func (s *server) onClaim(p *player, payload []byte) {
 	if e == nil {
 		return
 	}
+	if other := s.world.byKey[ownerKey(p.ID, key)]; other != 0 && other != e.ID {
+		return
+	}
 	if e.Owner == p.ID {
+		if e.awaitingBody && e.Key != key {
+			return
+		}
+		e.awaitingBody = false
 		s.world.rekey(e, key)
 		e.adoptionTried = nil
 		return
@@ -1700,13 +1927,9 @@ func (s *server) onClaim(p *player, payload []byte) {
 		w.u16(owner)
 		s.sendRel(p, msgOwner, w.b)
 	}
-	busy := false
-	for _, q := range s.players {
-		if q != p && q.Car == id && q.Seat == 0 {
-			busy = true
-		}
-	}
-	if busy || dist2(p.X, p.Y, e.X, e.Y) > 40*40 {
+	busy := s.seatOccupant(id, 0, p) != nil || s.reserved(id, p) || (p.seats.blocked == id && s.now < p.seats.blockedUntil)
+	if busy || p.Dead || p.AFK || p.Paused || p.SpecTarget != 0 || dist2(p.X, p.Y, e.X, e.Y) > 40*40 ||
+		(p.sharedSeats && (p.Car != id || p.Seat != 0) && !s.nearCar(p, e, 7)) {
 		reply(e.Owner)
 		return
 	}
@@ -1734,34 +1957,10 @@ func (s *server) giveVehicle(e *entity, p *player, key uint32) {
 	}
 }
 
-func (s *server) onTake(p *player, payload []byte) {
-	r := rbuf{b: payload}
-	id, ok := r.u32()
-	if !ok {
-		return
-	}
-	e := s.world.ents[id]
-	if e == nil || e.Kind != kindPickup || e.Owner == p.ID {
-		return
-	}
-	if dist2(p.X, p.Y, e.X, e.Y) > 15*15 {
-		return
-	}
-	if !s.auth.claimPickup(e.Model, e.X, e.Y, s.now) {
-		return
-	}
-	if owner := s.byID[e.Owner]; owner != nil {
-		w := wbuf{}
-		w.u32(e.ID)
-		w.u32(e.Key)
-		w.u16(p.ID)
-		s.sendRel(owner, msgTake, w.b)
-	}
-	s.world.remove(id)
-	s.unstream([]uint32{id})
-}
-
 func (s *server) onHit(p *player, payload []byte) {
+	if len(payload) != 13 || p.AFK || p.Paused || p.SpecTarget != 0 {
+		return
+	}
 	r := rbuf{b: payload}
 	target, ok1 := r.u32()
 	attacker, ok2 := r.u32()
@@ -1771,11 +1970,12 @@ func (s *server) onHit(p *player, payload []byte) {
 	// Validate damage sanity (u8 weapon, u16 damage in tenths of HP <= 500 HP).
 	_, _ = r.u8()
 	dmgTenths, okDmg := r.u16()
-	if !okDmg || dmgTenths > 5000 {
+	if !okDmg || dmgTenths == 0 || dmgTenths > 5000 {
 		return
 	}
 	e := s.world.ents[target]
-	if e == nil || e.Owner == p.ID {
+	if e == nil || e.Owner == p.ID || (e.Kind != kindPed && e.Kind != kindVeh) ||
+		(p.sharedSeats && !p.stream[target]) {
 		return
 	}
 	if e.Kind == kindPed {
@@ -1803,21 +2003,51 @@ func (s *server) onHit(p *player, payload []byte) {
 	}
 	if e.isPlayer() {
 		// Server-authoritative spawn shield, dead/AFK immunity, and coop squad anti-FF.
-		if owner.Dead || owner.AFK || s.now < owner.SpawnShieldUntil {
+		if owner.Dead || owner.AFK || owner.Paused || owner.pauseHint != 0 || s.now < owner.SpawnShieldUntil {
 			return
 		}
 		if attEnt != nil && !attEnt.isPlayer() && attEnt.Kind == kindPed &&
 			attEnt.squadMember() &&
-			(s.mode == "hold" || s.mode == "crazy" || s.mode == "escape") {
+			(s.auto == 3 || s.auto == 5 || s.auto == 2) {
+			return
+		}
+	}
+	var action byte
+	if payload[12] != 0 {
+		if payload[12] != versusContact || payload[8] != 0 {
+			return
+		}
+		action, dmgTenths = s.versusImpact(p, attEnt, e)
+		if action == 0 {
 			return
 		}
 	}
 	if attEnt != nil && attEnt.isPlayer() && (e.isPlayer() || e.squadMember() || (e.Kind == kindVeh && owner.Car == e.ID)) {
-		s.recordSquadHit(owner, p, dmgTenths)
+		defender := owner
+		if e.squadMember() && e.script != nil {
+			defender = e.script.home
+		}
+		s.recordSquadHit(defender, p, dmgTenths)
 	}
 	w := wbuf{}
 	w.b = append(w.b, payload...)
+	w.b[12] = action // only the server can attach an absolute health correction
+	if action != 0 {
+		binary.LittleEndian.PutUint16(w.b[9:], dmgTenths)
+	}
 	w.u16(p.ID)
+	if !e.isPlayer() && (owner.AFK || owner.Paused) {
+		h := s.pausedHit(e, dmgTenths)
+		if h == nil {
+			return
+		}
+		if owner.sharedSeats {
+			w.b[12] = 1
+			w.f32(h.hp)
+			w.u8(h.armour)
+			w.u16(e.Model)
+		}
+	}
 	s.sendRel(owner, msgHit, w.b)
 }
 
@@ -1825,6 +2055,7 @@ const (
 	evDeath      = 1
 	evExplosion  = 2
 	evShot       = 3
+	evPickup     = 4
 	evCarFlags   = 5
 	evEscaped    = 6 // a helicopter or boat took the player out
 	evCarLock    = 7
@@ -1837,6 +2068,9 @@ const (
 	evCarAct     = 14 // ped enter/exit car task: x, y, z, pedId, carId, act (1=drv,2=pass,3=exit), seat
 	evBoarding   = 16
 	evEvacFailed = 17
+	evFlight     = 18 // in-flight position, velocity and remaining fuse
+	evImpact     = 19 // one final contact for an identified projectile
+	evGroundFire = 20 // active ground fire positions from one owner
 	evGate       = 15 // moving gate / script door: x, y, z, model(u16), home(f32x3), cur(f32x3)
 )
 
@@ -1845,6 +2079,22 @@ func (s *server) onEvent(p *player, payload []byte) {
 		return
 	}
 	switch payload[0] {
+	case evGate:
+		s.onGate(p, payload)
+		return
+	case evFlight, evThrow, evImpact:
+		s.projectileEvent(p, payload)
+		return
+	case evGroundFire:
+		s.fireFrame(p, payload)
+		return
+	case evPickup:
+		if len(payload) == 15 {
+			if x, y, z, ok := blobPos(payload[1:]); ok {
+				s.takePickup(p, binary.LittleEndian.Uint16(payload[13:]), x, y, z)
+			}
+		}
+		return
 	case evDeath:
 		r := rbuf{b: payload[1:]}
 		killer, _ := r.u32()
@@ -1868,6 +2118,13 @@ func (s *server) onEvent(p *player, payload []byte) {
 		p.Dead = true
 		p.Car = 0
 		p.Seat = 255
+		if s.arenaLife(p) {
+			// WAVES and INF_WVS keep the actor pool. A life loss does
+			// not end a wave, invalidate the pilot or create new NPC ids.
+			s.announceDeath(p, killer, weapon)
+			return
+		}
+		s.forgetScripts(p)
 		// Transfer before the dying client sends its restart DEL batch.
 		s.saveSquadThreats(p)
 		{
@@ -1878,7 +2135,14 @@ func (s *server) onEvent(p *player, payload []byte) {
 				if e == nil || e.isPlayer() {
 					continue
 				}
-				if s.adoptZombie(e, load) {
+				// Hold and Crazy give the respawning player a fresh native
+				// squad. Keeping the old formation would stack it at the spawn.
+				if isWaveMode(s.mode) && e.squadMember() && len(e.Twins) == 0 {
+					s.world.remove(id)
+					deadGone = append(deadGone, id)
+					continue
+				}
+				if s.returnScript(e) || s.adoptZombie(e, load) {
 					continue
 				}
 				if e.Anchor == 0 && isWaveMode(s.mode) &&
@@ -2026,23 +2290,32 @@ func (s *server) onEvent(p *player, payload []byte) {
 	typ := payload[0]
 	switch typ {
 	case evExplosion, evFire:
-		if len(payload) < 14 {
+		if len(payload) != 14 || !p.Ready || p.AFK || p.Paused || p.SpecTarget != 0 ||
+			typ == evExplosion && payload[13] > 12 || typ == evFire && payload[13] > 2 {
+			return
+		}
+		x, y, z, ok := blobPos(payload[1:])
+		if !ok || dist2(x, y, p.X, p.Y) > 275*275 || !between(z, p.Z-240, p.Z+240) {
 			return
 		}
 	case evCarAct:
-		if len(payload) < 23 {
-			return
-		}
-	case evGate:
-		if len(payload) < 39 {
+		if !s.carAction(p, payload) {
 			return
 		}
 	case evShot:
-		if len(payload) < 34 {
+		if len(payload) < 34 || len(payload) > 35 || p.Paused || p.AFK || p.SpecTarget != 0 || p.Dead || payload[17] == 0 || payload[17] > 30 {
 			return
 		}
-	case evThrow:
-		if len(payload) < 30 {
+		shooter := s.world.ents[binary.LittleEndian.Uint32(payload[13:])]
+		x, y, z, ok := blobPos(payload[1:])
+		if !ok || shooter == nil || shooter.Owner != p.ID || shooter.Kind != kindPed ||
+			dist2(x, y, shooter.X, shooter.Y) > 45*45 || !between(z, shooter.Z-35, shooter.Z+35) {
+			return
+		}
+		if _, _, _, ok := blobPos(payload[18:]); !ok {
+			return
+		}
+		if hp, _, ok := pedHealth(shooter.State); ok && hp == 0 {
 			return
 		}
 	case evCarFlags, evCarLock, evCarWheels:
@@ -2130,6 +2403,9 @@ func (s *server) onEvent(p *player, payload []byte) {
 		}
 		d := dist2(o.X, o.Y, x, y)
 		if shot {
+			if !o.stream[binary.LittleEndian.Uint32(payload[13:])] {
+				continue
+			}
 			maxD := float32(250 * 250)
 			if npcShot {
 				maxD = 140 * 140
@@ -2138,7 +2414,7 @@ func (s *server) onEvent(p *player, payload []byte) {
 				s.sendUnrel(o, msgEvent, w.b)
 			}
 		} else if typ == evExplosion {
-			if d <= 350*350 && o.rxExpl.allow(s.now, 8) {
+			if o.Area == p.Area && d <= 350*350 && o.rxExpl.allow(s.now, 8) {
 				s.sendRel(o, msgEvent, w.b)
 			}
 		} else if typ == evFire {
@@ -2249,12 +2525,20 @@ func (s *server) drop(p *player, reason string) {
 		return
 	}
 	fmt.Printf("- %s (%s)\n", p.Nick, reason)
+	s.forgetScripts(p)
+	if p.AFK {
+		p.seats.nextPassengerSave = 0
+		s.followPausedSeat(p)
+	}
 	p.saveProfile()
 	s.leaveEvac(p)
 	s.forgetThreat(p.ID)
 	s.saveSquadThreats(p)
 	delete(s.players, p.Key)
 	delete(s.byID, p.ID)
+	if len(s.players) == 0 {
+		clear(s.auth.takenPickups)
+	}
 	for _, o := range s.players {
 		if o.InvitedBy == p.ID {
 			o.InvitedBy = 0
@@ -2281,9 +2565,12 @@ func (s *server) drop(p *player, reason string) {
 				continue
 			}
 		}
+		if s.keepBags(e) {
+			continue
+		}
 		// Crew and reserved cars without another human occupant belong
 		// to this profile. Do not leave copies with the nearest spectator.
-		if !p.savedEntity(e) && (s.adoptZombie(e, load) || s.handOff(e)) {
+		if s.returnScript(e) || s.returnLoan(e, p) || !p.savedEntity(e) && (s.adoptZombie(e, load) || s.handOff(e)) {
 			continue
 		}
 		s.world.remove(id)
@@ -2408,7 +2695,7 @@ func (s *server) tick() {
 	const afkTimeoutMs = 600000
 	for _, p := range s.players {
 		if p.Ready {
-			wantAFK := p.Paused || (p.LastSync > 0 && s.now-p.LastSync > 3500)
+			wantAFK := p.Paused || (p.pauseHint != 0 && s.now >= p.pauseHint) || (p.LastSync > 0 && s.now-p.LastSync > 3500)
 			s.setAFK(p, wantAFK)
 		}
 		if p.SpecTarget != 0 {
@@ -2418,7 +2705,9 @@ func (s *server) tick() {
 				s.stopSpec(p)
 			}
 		}
+		s.recordRide(p)
 		if p.AFK {
+			s.followPausedSeat(p)
 			if s.now-p.Heard > afkTimeoutMs {
 				s.drop(p, "AFK таймаут")
 				continue
@@ -2455,6 +2744,10 @@ func (s *server) tick() {
 	s.matchTick()
 	s.authTick()
 	refresh := s.tickN%uint32(s.cfg.TickRate/4+1) == 0
+	if refresh {
+		s.tickGates()
+		s.updatePopulation()
+	}
 	for _, p := range s.players {
 		silentAFK := p.AFK && s.now-p.Heard > 3000
 		if !p.changing && !silentAFK && (refresh || p.needRefresh) {
