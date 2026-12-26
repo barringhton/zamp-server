@@ -6,7 +6,8 @@ import (
 )
 
 // Session layer over UDP. Every datagram carries a transport seq and acks.
-// Reliable messages also carry an ordered seq and are delivered in order.
+// Reliable messages also carry an ordered sequence. An independent hit
+// on an existing zombie may be consumed early, exactly once.
 // A lost reliable message is resent under a fresh transport seq, so the
 // 32-bit ack window never falls behind it.
 
@@ -36,6 +37,8 @@ type session struct {
 	held map[uint16]delivered
 
 	needAck  bool
+	lateAck  bool
+	lateSeq  uint16
 	heard    int // datagrams received since we last sent one
 	lastSend int64
 }
@@ -118,6 +121,13 @@ func (s *session) frame(typ byte, body []byte, now int64) []byte {
 	h := header{Type: typ, Seq: s.localSeq, Ack: s.remoteSeq, AckBits: s.recvBits}
 	s.localSeq++
 	s.lastSend = now
+	if s.lateAck {
+		// This receipt covers one outlier. Keep the current window and
+		// any outstanding ordinary ACK intact for the next datagram.
+		h.Ack, h.AckBits = s.lateSeq, 1
+		s.lateAck = false
+		return encode(h, body)
+	}
 	s.needAck = false
 	s.heard = 0
 	return encode(h, body)
@@ -147,7 +157,9 @@ func (s *session) resend(now, after int64) [][]byte {
 	}
 	var due []uint16
 	for r, m := range s.pending {
-		if now-m.sentAt >= after {
+		// One early retry for a hit. It keeps its ordered ID, so a late
+		// original cannot deal the same damage again.
+		if now-m.sentAt >= after || m.typ == msgHit && m.firstAt == m.sentAt && now-m.sentAt >= resendAfter {
 			due = append(due, r)
 		}
 	}
@@ -180,9 +192,25 @@ func (s *session) resend(now, after int64) [][]byte {
 	return out
 }
 
+// A reliable message can still be valid after a burst of 32 newer
+// datagrams. The normal ACK mask cannot represent it, even on a retry
+// that takes the same slow path. Trigger an immediate separate receipt.
+func (s *session) acceptReliable(seq uint16) {
+	if s.haveRemote && seqDelta(seq, s.remoteSeq) <= -32 {
+		s.lateSeq, s.lateAck = seq, true
+		return
+	}
+	s.observe(seq)
+	s.needAck = true
+}
+
 // receive handles one datagram and returns the messages ready for the game,
 // reliable ones in send order.
 func (s *session) receive(h header, payload []byte) []delivered {
+	return s.receiveReady(h, payload, nil)
+}
+
+func (s *session) receiveReady(h header, payload []byte, readyHit func([]byte) bool) []delivered {
 	s.applyAck(h.Ack, h.AckBits)
 	s.heard++
 	if h.Type&relFlag == 0 {
@@ -207,14 +235,19 @@ func (s *session) receive(h header, payload []byte) []delivered {
 				// message and will resend it once the gap drains.
 				return nil
 			}
+			if typ == msgHit && readyHit != nil && readyHit(payload[2:]) {
+				// Leave a receipt in this slot until the ordered cursor passes
+				// it. Neither a duplicate nor filling the gap can replay it.
+				s.held[r] = delivered{}
+				s.acceptReliable(h.Seq)
+				return []delivered{{typ, payload[2:]}}
+			}
 			s.held[r] = delivered{typ, append([]byte(nil), payload[2:]...)}
 		}
-		s.observe(h.Seq)
-		s.needAck = true
+		s.acceptReliable(h.Seq)
 		return nil
 	}
-	s.observe(h.Seq)
-	s.needAck = true
+	s.acceptReliable(h.Seq)
 	if d < 0 {
 		return nil
 	}
@@ -226,7 +259,9 @@ func (s *session) receive(h header, payload []byte) []delivered {
 			break
 		}
 		delete(s.held, s.inR)
-		out = append(out, m)
+		if m.typ != msgAck {
+			out = append(out, m)
+		}
 		s.inR++
 	}
 	return out

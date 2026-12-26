@@ -354,9 +354,16 @@ func (s *server) onProfile(p *player, data []byte, final bool) {
 		}
 		return
 	}
-	if p.extracted || p.Dead || (!p.Ready && !(final && p.changing && p.wasReady)) || p.HP == 0 || p.SpecTarget != 0 || (!final && s.now-p.profileAt < 1000) {
+	if p.extracted || p.Dead || (!p.Ready && !(final && p.changing && p.wasReady)) || p.HP == 0 || p.SpecTarget != 0 || (!final && s.now-p.profileAt < 1000) || s.waitingForRescue(p) {
 		return
 	}
+	s.applyGear(p, data, final)
+}
+
+// The caller checked the profile version, life and game state. Both
+// periodic saves and the final pre-boarding frame use the same decoder.
+func (s *server) applyGear(p *player, data []byte, final bool) {
+	r := rbuf{b: data[4:]}
 	if final {
 		if len(data) < gearBytes+finalPackBytes {
 			return

@@ -12,6 +12,18 @@ type weaponDef struct {
 	Ammo    int
 }
 
+// Bullet weapons in ZA, including the alternate cities' loadouts.
+// Scripted explosives and tranquilizers stay on the ordered path.
+func bulletWeapon(id byte) bool {
+	return id >= 22 && id <= 34 || id == 38 ||
+		id >= 70 && id <= 91 || id >= 94 && id <= 105 ||
+		id >= 111 && id <= 113 || id == 116 || id == 117 || id == 120 ||
+		id >= 136 && id <= 147 || id == 149 || id == 150 || id == 152 ||
+		id >= 165 && id <= 176 || id == 181 || id == 182 ||
+		id >= 195 && id <= 206 || id == 211 || id == 212 ||
+		id >= 225 && id <= 229
+}
+
 // Stock GTA SA + popular custom Zombie Andreas weapon definitions for /gun <name|id>.
 var weaponTable = []weaponDef{
 	// Melee

@@ -25,6 +25,113 @@ func syncPair(t *testing.T, mode string) (*server, *player, *player) {
 	return s, a, b
 }
 
+func TestParkingTwinsTrackSlotsAcrossHandleChanges(t *testing.T) {
+	s, a, b := syncPair(t, "survival")
+	park := func(p *player, key, slot uint32, x float32) {
+		w := wbuf{}
+		w.u32(key)
+		w.u8(kindVeh)
+		w.u16(15472)
+		w.blob([]byte{0, 0})
+		w.blob(vehBlobWithTrailer(x, 0, 13, 0))
+		w.u32(0x5F2400 + slot)
+		s.onNew(p, w.b)
+	}
+	park(a, 501, 77, 0)
+	park(a, 502, 78, 4)
+	first := s.world.ents[s.world.byKey[ownerKey(a.ID, 501)]]
+	second := s.world.ents[s.world.byKey[ownerKey(a.ID, 502)]]
+	park(b, 650, 77, 0)
+	park(b, 650, 77, 0)
+	// The engine released the local vehicle and PARK_C regenerated it
+	// beside another identical model before its old handle was retired.
+	park(b, 651, 77, 3.9)
+	park(b, 652, 78, 4.1)
+	if len(s.world.ents) != 4 || first.Twins[b.ID] != 651 || second.Twins[b.ID] != 652 {
+		t.Fatalf("wrong parking assignment: entities=%d twins=%v / %v", len(s.world.ents), first.Twins, second.Twins)
+	}
+	if !s.handOff(first) || first.Owner != b.ID || first.Key != 651 {
+		t.Fatal("the latest native vehicle must survive departure of its first owner")
+	}
+}
+
+func TestParkingPlanSurvivesJoinAndVehicleUse(t *testing.T) {
+	s, a, b := syncPair(t, "survival")
+	const x, heading, model = 0x629c + 77*4, 0x6b48 + 77*4, 0x698c + 77*4
+	update := func(p *player, flags byte, px, angle float32, car uint32) {
+		w := wbuf{}
+		w.u8(flags)
+		w.u16(3)
+		w.u32(x)
+		w.f32(px)
+		w.u32(heading)
+		w.f32(angle)
+		w.u32(model)
+		w.u32(car)
+		s.onState(p, w.b)
+	}
+	update(a, stateSeed, 2124.515, 359.734, 15472)
+	update(b, stateSeed|stateSeedAck, 1389.336, 335.442, 0)
+	if s.state.vals[model] != 15472 {
+		t.Fatal("regeneration removed the original parked vehicle")
+	}
+	update(b, 0, 1389.336, 335.442, 0)
+	if s.state.vals[x] != int32(math.Float32bits(2124.515)) || s.state.vals[heading] != int32(math.Float32bits(359.734)) || s.state.vals[model] != 0 {
+		t.Fatal("parking coordinates must stay fixed when the vehicle is taken")
+	}
+}
+
+func TestSimultaneousDriverApproaches(t *testing.T) {
+	s, a, b := syncPair(t, "survival")
+	v := vehBlobWithTrailer(0, 0, 0, 0)
+	binary.LittleEndian.PutUint32(v[36:], math.Float32bits(1000))
+	car, _ := s.world.register(a.ID, 8, kindVeh, 411, nil, v, s.now)
+	b.stream[car.ID] = true
+	action := func(p *player, act, door byte) bool {
+		var payload [23]byte
+		payload[0], payload[21], payload[22] = evCarAct, act, door
+		binary.LittleEndian.PutUint32(payload[13:], uint32(p.ID))
+		binary.LittleEndian.PutUint32(payload[17:], car.ID)
+		return s.carAction(p, payload[:])
+	}
+	cancel := wbuf{}
+	cancel.u8(seatCancel)
+	cancel.u32(car.ID)
+	car.State[45] = 2
+	action(a, 1, 0)
+	if a.seats.enter != 0 {
+		t.Fatal("a locked car was reserved")
+	}
+	car.State[45] = 0
+	if !action(a, 1, 1) || action(b, 1, 0) || a.seats.enter != car.ID || b.seats.enter != 0 {
+		t.Fatal("two approaches through different doors won the driver seat")
+	}
+	if !action(b, 2, 2) {
+		t.Fatal("an unrelated passenger door was blocked")
+	}
+	s.onSeat(b, cancel.b)
+	if !s.reserved(car.ID, b) {
+		t.Fatal("another player could cancel the first driver's approach")
+	}
+	s.onSeat(a, cancel.b)
+	s.now += 900
+	if s.reserved(car.ID, b) || !action(b, 1, 0) || b.seats.enter != car.ID {
+		t.Fatal("abandoned approach kept the driver seat")
+	}
+	s.now += 5600
+	if !action(a, 1, 1) || a.seats.enter != car.ID {
+		t.Fatal("unconfirmed entry did not expire")
+	}
+	drive := pedBlob(0, 0, 0, car.ID, 0, 100)
+	if got, _, _ := pedCar(s.acceptSeat(b, drive)); got != 0 {
+		t.Fatal("late seat snapshot stole a reservation")
+	}
+	s.notePlayer(a, s.acceptSeat(a, drive))
+	if a.seats.enter != 0 || a.Car != car.ID || action(b, 1, 0) {
+		t.Fatal("occupied car must use the driver swap path")
+	}
+}
+
 func TestDriverSwapReservesExactlyOneSeat(t *testing.T) {
 	s, a, b := syncPair(t, "survival")
 	v := vehBlobWithTrailer(0, 0, 0, 0)

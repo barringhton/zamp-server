@@ -72,7 +72,8 @@ const (
 	kindObject = 4
 )
 
-// Ped state blob. The server reads only this fixed prefix.
+// Common ped prefix. The optional ZA run estimator in motion.go also
+// checks the length and animation slots of the extended layout.
 //
 //	0  f32x3 position
 //	12 u32   vehicle netId (0 on foot)

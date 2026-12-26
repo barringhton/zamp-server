@@ -6,6 +6,8 @@ import "encoding/binary"
 // copy. The server keeps the newest state blob and decides who sees what.
 type entity struct {
 	threat       squadThreat
+	run          zombieRun
+	firstStamp   uint32 // temporary owner-local reference until the first ordinary SYNC
 	ID           uint32
 	Owner        uint16
 	Key          uint32 // owner-local key
@@ -67,6 +69,12 @@ func campPlacement(anchor uint32) bool {
 	return anchor >= first && anchor < first+16*camps && anchor%16 < 10
 }
 
+// PARK_C numbers its slots from 1. Two adjacent slots may roll the same
+// model, and a streamed-out local handle may be regenerated before DEL.
+func parkingPlacement(anchor uint32) bool {
+	return anchor > 0x5F2400 && anchor < 0x5F2400+parks
+}
+
 // twinOf finds the placed entity another game announced at this spot that
 // owner has no twin of yet, nearest first. If skip is non-nil, entities for
 // which skip returns true are ignored.
@@ -83,6 +91,12 @@ func (w *world) twinOf(owner uint16, kind byte, model uint16, anchor uint32, x, 
 			continue
 		}
 		if skip != nil && skip(e) {
+			continue
+		}
+		if kind == kindVeh && parkingPlacement(anchor) && parkingPlacement(e.Anchor) {
+			if anchor == e.Anchor && dist2(e.X, e.Y, x, y) < twinRangeCar*twinRangeCar && e.Z-z < 5 && z-e.Z < 5 {
+				return e
+			}
 			continue
 		}
 		if _, ok := e.Twins[owner]; ok {
@@ -121,6 +135,8 @@ func (w *world) register(owner uint16, key uint32, kind byte, model uint16, spaw
 			}
 			e.Kind, e.Model, e.Spawn = kind, model, spawn
 			w.setState(e, state, now)
+			e.run = zombieRun{}
+			e.firstStamp = 0
 			return e, replaced
 		}
 		delete(w.byKey, k)
@@ -152,6 +168,9 @@ func (w *world) setState(e *entity, state []byte, now int64) {
 		state = e.reconcileHealth(state)
 	}
 	if x, y, z, ok := blobPos(state); ok {
+		if e.Kind == kindPed {
+			e.run = e.nextRun(state, x, y, z, now)
+		}
 		e.X, e.Y, e.Z = x, y, z
 		e.State = state
 		e.StateAt = now
@@ -212,6 +231,8 @@ func (w *world) owned(owner uint16) []uint32 {
 }
 
 func (w *world) transfer(e *entity, owner uint16, key uint32) {
+	e.run = zombieRun{}
+	e.firstStamp = 0
 	e.adoptionTried = nil
 	e.awaitingBody = false
 	if w.byKey[ownerKey(e.Owner, e.Key)] == e.ID {

@@ -1027,6 +1027,24 @@ func TestTeleportImmediateRefreshStreams(t *testing.T) {
 	if !g.stream[nearEnt.ID] || g.stream[farEnt.ID] {
 		t.Fatalf("/tp did not refresh streams: near=%v far=%v", g.stream[nearEnt.ID], g.stream[farEnt.ID])
 	}
+	// Input keeps flowing from the old street until SPAWN reaches GTA.
+	s.now = 1400
+	s.onSync(g, 3, mkSync(1350, 1002, 0, 5))
+	if g.X != 0 || !g.stream[nearEnt.ID] || g.stream[farEnt.ID] {
+		t.Fatal("late pre-teleport state removed the new crowd")
+	}
+	s.now = 1900
+	s.onSync(g, 5, mkSync(1800, 2, 0, 5))
+	s.onSync(g, 4, mkSync(1650, 1003, 0, 5))
+	if g.X != 2 || g.tpUntil != 0 || !g.stream[nearEnt.ID] || g.stream[farEnt.ID] {
+		t.Fatal("destination was not confirmed or an older sample won")
+	}
+	s.teleportPlayer(g, 1000, 0, 5, 0)
+	s.now += 2600
+	s.onSync(g, 6, mkSync(uint32(s.now), 3, 0, 5))
+	if g.X != 3 || g.tpUntil != 0 || !g.stream[nearEnt.ID] || g.stream[farEnt.ID] {
+		t.Fatal("failed teleport left a player stuck at the destination")
+	}
 }
 
 func TestPedInVehicleStreamingConsistency(t *testing.T) {

@@ -24,9 +24,10 @@ import (
 // progress) is never shared: another game's handle names nothing, or the
 // wrong thing, in this one.
 
-// scmSize identifies the main.scm the offsets below were read from. A game
-// with another SCM gets no groups, rather than wrong ones.
-const scmSize = 7968232 + 8192 // 81.9e with the fixed native session section
+// Stable wire and save identifier for the 81.9e world layout. Expanding
+// the launcher's appended session from 8 to 10 KiB moves mission code
+// but no world globals. Both editions use this identifier in state.lua.
+const scmSize = 7968232 + 8192
 
 type respawnRule struct {
 	When  int32 // value meaning "gone"
@@ -381,10 +382,15 @@ func (s *server) onState(p *player, payload []byte) {
 		if !ok1 || !ok2 {
 			break
 		}
-		if _, ok := s.state.shared(off); !ok {
+		group, shared := s.state.shared(off)
+		if !shared {
 			continue
 		}
-		if old, have := s.state.vals[off]; have && seed {
+		// PARK_C randomizes coordinates on startup. A later arrival must
+		// not move the parking spot of a running world. Its occupant can
+		// still be taken, destroyed or replaced by a mission.
+		fixed := group.Name == "park.x" || group.Name == "park.y" || group.Name == "park.z" || group.Name == "park.heading"
+		if old, have := s.state.vals[off]; have && (seed || fixed) {
 			if old != int32(v) {
 				reconcile = append(reconcile, stateEntry{off, old})
 			}

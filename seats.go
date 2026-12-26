@@ -14,6 +14,7 @@ const (
 	seatChange     = 2
 	seatReject     = 3
 	doorSample     = 4
+	seatCancel     = 5
 )
 
 type seatControl struct {
@@ -152,6 +153,23 @@ func (s *server) nearCar(p *player, e *entity, radius float32) bool {
 		dist2(p.X, p.Y, e.X, e.Y) <= radius*radius && math.Abs(float64(p.Z-e.Z)) <= 3.5
 }
 
+func canBoardCar(car *entity) bool {
+	if car == nil || car.Kind != kindVeh || len(car.State) < vehStateMin {
+		return false
+	}
+	lock := car.State[45]
+	health := math.Float32frombits(binary.LittleEndian.Uint32(car.State[36:]))
+	if lock == 2 || lock == 3 || lock == 4 || lock == 7 || !(health > 0 && health <= 100000) {
+		return false
+	}
+	var speed int64
+	for j := 24; j < 30; j += 2 {
+		v := int64(int16(binary.LittleEndian.Uint16(car.State[j:])))
+		speed += v * v
+	}
+	return speed <= 1200*1200
+}
+
 func (s *server) onSeat(p *player, payload []byte) {
 	if !p.sharedSeats || len(payload) < 5 {
 		return
@@ -162,6 +180,15 @@ func (s *server) onSeat(p *player, payload []byte) {
 	car := s.world.ents[id]
 	if op == doorSample {
 		s.onDoor(p, car, &r)
+		return
+	}
+	if op == seatCancel {
+		if len(r.b) == 0 && p.seats.enter == id && p.Car == 0 {
+			p.seats.enter = 0
+			if p.seats.doorCar == id {
+				p.seats.doorUntil = 0
+			}
+		}
 		return
 	}
 	oldID, ok := r.u16()
@@ -175,19 +202,9 @@ func (s *server) onSeat(p *player, payload []byte) {
 		p.seats.enterUntil > s.now && p.seats.enter != 0 {
 		return
 	}
-	lock := car.State[45]
-	health := math.Float32frombits(binary.LittleEndian.Uint32(car.State[36:]))
-	if lock == 2 || lock == 3 || lock == 4 || lock == 7 || !(health > 0 && health <= 100000) {
+	if !canBoardCar(car) {
 		return
 	}
-	var speed int64
-	for j := 24; j < 30; j += 2 {
-		v := int64(int16(binary.LittleEndian.Uint16(car.State[j:])))
-		speed += v * v
-	}
-	if speed > 1200*1200 {
-		return
-	} // a moving car cannot be grabbed from the street
 	p.seats.enter, p.seats.enterUntil = id, s.now+5500
 	old.seats.blocked, old.seats.blockedUntil, old.seats.lastReject = id, s.now+2800, s.now
 	old.seats.enter = 0
@@ -279,10 +296,24 @@ func (s *server) carAction(p *player, payload []byte) bool {
 	} else if act == 2 && seat == 0 {
 		return false
 	}
-	if act < 3 && (s.seatOccupant(car.ID, seat, p) != nil || (seat == 0 && s.reserved(car.ID, p))) {
+	if act < 3 && s.seatOccupant(car.ID, seat, p) != nil {
+		return false
+	}
+	if act == 1 && s.reserved(car.ID, p) {
+		// Stop the second driver's native approach before both clients
+		// finish sliding into the same empty seat. NPCs never evict a player.
+		if ped.isPlayer() && p.sharedSeats && p.Car == 0 && s.nearCar(p, car, 12) {
+			s.rejectSeat(p, car.ID, 0)
+		}
 		return false
 	}
 	if ped.isPlayer() && p.sharedSeats && seat < 4 && s.nearCar(p, car, 12) {
+		// Use the same short lease as a takeover. An on-foot cancellation,
+		// a successful seat snapshot, death or timeout releases it.
+		if act == 1 && p.Car == 0 && canBoardCar(car) &&
+			(p.seats.blocked != car.ID || s.now >= p.seats.blockedUntil) {
+			p.seats.enter, p.seats.enterUntil = car.ID, s.now+5500
+		}
 		p.seats.doorCar, p.seats.doorSeat, p.seats.doorUntil = car.ID, door, s.now+8300
 	}
 	return true

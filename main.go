@@ -18,7 +18,7 @@ import (
 )
 
 const protoVersion = 4
-const serverVersion = "v1.1.2"
+const serverVersion = "v1.1.3"
 
 type modeDef struct {
 	Map string `json:"map"`
@@ -108,68 +108,71 @@ func clampInt(v, lo, hi int) int {
 }
 
 type player struct {
-	mode           string
-	profile        progress
-	transfer       partyTransfer
-	partySeq       uint32
-	partyAt        int64
-	writes         *profileWrites
-	resetUntil     int64
-	profilePath    string
-	profileAt      int64
-	profileVersion uint32
-	playMode       int  // native mode of the profile loaded for this connection
-	versusSide     byte // starting side, flipped on even rounds
-	changing       bool // still on the previous map until the launcher closes the client
-	wasReady       bool
-	statsAt        int64
-	profileReady   bool
-	extracted      bool // boarding confirmed, cutscene still running
-	ID             uint16
-	Nick           string
-	Lang           string
-	Addr           *net.UDPAddr
-	Key            string
-	S              *session
-	Heard          int64
-	Color          uint32
-	Rcon           bool
-	RconFails      int
-	RconFailAt     int64
-	God            bool
-	SpecTarget     uint16
-	SpecRetX       float32
-	SpecRetY       float32
-	SpecRetZ       float32
-	SpecRetA       byte
-	SpecSaved      bool
-	Ready          bool
-	X, Y           float32
-	Z              float32
-	HP             uint16
-	Armour         byte
-	Car            uint32
-	Seat           byte
-	sharedSeats    bool
-	zoneLeader     uint16
-	zoneKnown      bool
-	zoneFlags      byte
-	lent           map[uint32]*entity
-	seats          seatControl
-	strike         versusStrike
-	Area           byte
-	Dead           bool
-	AFK            bool
-	AFKSince       int64
-	Paused         bool
-	pauseSeq       uint16
-	havePauseSeq   bool
-	pingSeq        uint16
-	havePingSeq    bool
-	pauseHint      int64
-	Idle           bool
-	LastSync       int64
-	Ping           int
+	mode              string
+	profile           progress
+	transfer          partyTransfer
+	partySeq          uint32
+	partyAt           int64
+	writes            *profileWrites
+	resetUntil        int64
+	profilePath       string
+	profileAt         int64
+	profileVersion    uint32
+	playMode          int  // native mode of the profile loaded for this connection
+	versusSide        byte // starting side, flipped on even rounds
+	changing          bool // still on the previous map until the launcher closes the client
+	wasReady          bool
+	statsAt           int64
+	profileReady      bool
+	extracted         bool   // boarding confirmed, cutscene still running
+	rescueCall        uint32 // client has the shared ending for this call
+	rescueWaiting     bool   // used the action key on the pier
+	rescueAttachUntil int64  // reservation pending the passenger's native seat
+	ID                uint16
+	Nick              string
+	Lang              string
+	Addr              *net.UDPAddr
+	Key               string
+	S                 *session
+	Heard             int64
+	Color             uint32
+	Rcon              bool
+	RconFails         int
+	RconFailAt        int64
+	God               bool
+	SpecTarget        uint16
+	SpecRetX          float32
+	SpecRetY          float32
+	SpecRetZ          float32
+	SpecRetA          byte
+	SpecSaved         bool
+	Ready             bool
+	X, Y              float32
+	Z                 float32
+	HP                uint16
+	Armour            byte
+	Car               uint32
+	Seat              byte
+	sharedSeats       bool
+	zoneLeader        uint16
+	zoneKnown         bool
+	zoneFlags         byte
+	lent              map[uint32]*entity
+	seats             seatControl
+	strike            versusStrike
+	Area              byte
+	Dead              bool
+	AFK               bool
+	AFKSince          int64
+	Paused            bool
+	pauseSeq          uint16
+	havePauseSeq      bool
+	pingSeq           uint16
+	havePingSeq       bool
+	pauseHint         int64
+	Idle              bool
+	LastSync          int64
+	Ping              int
 	// The player's line in Zombie Andreas's squad list, as its own game
 	// computes it (STATUS): percent and colour tier 0..3, plus their NPC squad.
 	HudPct  uint16
@@ -195,8 +198,9 @@ type player struct {
 	dirty        map[uint32]bool
 	lastSent     map[uint32]int64
 	needRefresh  bool
-	resumeSync   bool // refresh already-streamed entities when focus returns
-	rebuildWorld bool // the previous GTA actor pool was discarded on death
+	resumeSync   bool  // refresh already-streamed entities when focus returns
+	rebuildWorld bool  // the previous GTA actor pool was discarded on death
+	tpUntil      int64 // ignore pre-/tp positions until the client reaches the destination
 
 	// server-authoritative timing & per-receiver event rate limits
 	JoinedAt         int64
@@ -207,6 +211,8 @@ type player struct {
 	rxExpl           rateBucket
 	gateRate         rateBucket
 	gateSeen         map[gateKey]bool
+	fenceRate        rateBucket
+	fenceSeen        map[gateKey]bool
 	fxRate, fireRate rateBucket
 	fireStamp        int64
 	flying           map[uint16]flight
@@ -219,34 +225,36 @@ type player struct {
 }
 
 type server struct {
-	accounts *authService
-	cfg      config
-	conn     *net.UDPConn
-	players  map[string]*player
-	byID     map[uint16]*player
-	world    *world
-	gates    map[gateKey]*gateState
-	bikeBags map[uint32]uint32 // accessory kept with a ridden loan after its creator leaves
-	mode     string
-	mapName  string
-	auto     int
-	holdLoc  byte
-	holdNext *byte
-	host     uint16
-	tickN    uint32
-	hour     byte
-	minute   byte
-	day      byte // 1..31
-	month    byte // 1..12
-	wday     byte // 1..7, CClock::CurrentDay
-	weather  uint16
-	clockAt  int64
-	quit     chan struct{}
-	now      int64
-	start    time.Time
-	mu       sync.Mutex
-	state    *worldState
-	dataDir  string
+	accounts       *authService
+	cfg            config
+	conn           *net.UDPConn
+	players        map[string]*player
+	byID           map[uint16]*player
+	world          *world
+	gates          map[gateKey]*gateState
+	fences         map[gateKey]*brokenFence
+	nextFenceCheck int64
+	bikeBags       map[uint32]uint32 // accessory kept with a ridden loan after its creator leaves
+	mode           string
+	mapName        string
+	auto           int
+	holdLoc        byte
+	holdNext       *byte
+	host           uint16
+	tickN          uint32
+	hour           byte
+	minute         byte
+	day            byte // 1..31
+	month          byte // 1..12
+	wday           byte // 1..7, CClock::CurrentDay
+	weather        uint16
+	clockAt        int64
+	quit           chan struct{}
+	now            int64
+	start          time.Time
+	mu             sync.Mutex
+	state          *worldState
+	dataDir        string
 	// groups (group.go)
 	nextGroup    uint32
 	groupAt      int64
@@ -258,6 +266,7 @@ type server struct {
 	netem        *netem
 	evacActive   bool
 	evacBoarding bool
+	evacAwaiting bool
 	evacNext     int64
 	evacFrom     uint16
 	evacSite     byte
@@ -265,6 +274,9 @@ type server struct {
 	evacCall     uint32
 	evacPickup   extractionPoint
 	evacModel    uint16
+	evacVehicle  uint32
+	evacFlare    extractionPoint
+	evacTimeLeft int64 // boarding time preserved while another pilot takes over
 	evacX        float32
 	evacY        float32
 	evacZ        float32
@@ -340,9 +352,11 @@ func (s *server) applyMode(name string, announce bool) bool {
 	}
 	prevMode, prevMap := s.mode, s.mapName
 	s.gates = nil
+	s.fences = nil
 	s.bikeBags = nil
 	for _, p := range s.players {
 		p.gateSeen, p.flying, p.fireStamp = nil, nil, 0
+		p.fenceSeen = nil
 	}
 	s.mode = name
 	s.mapName = def.Map
@@ -496,13 +510,13 @@ func (s *server) handle(addr *net.UDPAddr, raw []byte) {
 			m.sentAt = 0
 		}
 	}
-	for _, m := range p.S.receive(h, payload) {
+	for _, m := range p.S.receiveReady(h, payload, func(hit []byte) bool { return s.readyZombieHit(p, hit) }) {
 		if s.players[p.Key] != p {
 			return
 		}
 		s.dispatch(p, h.Seq, m.typ, m.payload)
 	}
-	if p.S.heard >= ackEvery {
+	if p.S.lateAck || p.S.heard >= ackEvery {
 		s.send(p.Addr, p.S.unreliable(msgAck, nil, s.now))
 	}
 }
@@ -1139,7 +1153,9 @@ func (s *server) onNew(p *player, payload []byte) {
 		return
 	}
 	reclaim := kind == kindObject && s.reclaimBags(p, key, model, state)
-	e, replaced := s.world.register(p.ID, key, kind, model, spawn, state, s.now)
+	at, first := s.firstZombieStamp(p, key, kind, spawn, r.b)
+	e, replaced := s.world.register(p.ID, key, kind, model, spawn, state, at)
+	e.firstStamp = first
 	replaced = replaced || reclaim
 	if carKey != 0 {
 		e.CarKey = carKey
@@ -1254,6 +1270,13 @@ func (s *server) onSync(p *player, seq uint16, payload []byte) {
 		if !ok1 || !ok2 {
 			break
 		}
+		early := id == 0
+		if early {
+			id, state = s.earlyZombie(p, state)
+			if id == 0 {
+				continue
+			}
+		}
 		e := s.world.ents[id]
 		if e == nil || e.Owner != p.ID {
 			if id == uint32(p.ID) {
@@ -1282,11 +1305,23 @@ func (s *server) onSync(p *player, seq uint16, payload []byte) {
 			// client clock calibration: keep timestamps monotonic instead of dropping.
 			sampleAt = e.StateAt + 1
 		}
-		if _, _, _, ok := blobPos(state); !ok {
+		x, y, z, validPos := blobPos(state)
+		if !validPos {
 			continue
 		}
 		if id == uint32(p.ID) && s.arenaLife(p) && arenaTransit(state) {
 			continue
+		}
+		if id == uint32(p.ID) && p.tpUntil != 0 {
+			// A reliable SPAWN can still be in flight while SYNC reports the
+			// old street. Do not tear down the new stream and recreate its
+			// entire crowd twice. Keep processing other actors in this packet.
+			dz := z - p.Z
+			if s.now < p.tpUntil && !p.Dead && state[pedStateFlags]&pedFlagDead == 0 &&
+				dist2(x, y, p.X, p.Y)+dz*dz > 32*32 {
+				continue
+			}
+			p.tpUntil = 0
 		}
 		if e.Kind == kindObject && !s.validObject(p, e.Model, state) {
 			continue
@@ -1299,6 +1334,9 @@ func (s *server) onSync(p *player, seq uint16, payload []byte) {
 			road = driverRoad(p, e, sampleAt, state, r.b)
 		}
 		e.SyncSeq, e.HaveSeq = seq, true
+		if !early {
+			e.firstStamp = 0
+		}
 		s.world.setState(e, state, sampleAt)
 		if road != nil {
 			s.shareRoad(e, road)
@@ -1888,7 +1926,7 @@ func (s *server) flushSync(p *player) {
 		}
 		w.u32(id)
 		w.u16(uint16(age))
-		w.blob(e.State)
+		e.writeSyncState(&w)
 		p.lastSent[id] = s.now
 		count++
 	}
@@ -1957,6 +1995,27 @@ func (s *server) giveVehicle(e *entity, p *player, key uint32) {
 	}
 }
 
+// A direct shot by an active player at an already streamed common infected
+// does not depend on other actors' NEW/BIND traffic. All usual onHit checks
+// still run. Keep player combat, melee and scripted events strictly ordered.
+func (s *server) readyZombieHit(p *player, b []byte) bool {
+	if len(b) != 13 || b[12] != 0 || !p.Ready || p.AFK || p.Paused || p.changing || p.Dead ||
+		p.SpecTarget != 0 || p.pauseHint != 0 || binary.LittleEndian.Uint32(b[4:]) != uint32(p.ID) {
+		return false
+	}
+	if !bulletWeapon(b[8]) {
+		return false
+	}
+	id := binary.LittleEndian.Uint32(b)
+	e := s.world.ents[id]
+	if e == nil || !p.stream[id] || e.isPlayer() || e.Owner == p.ID || e.Kind != kindPed || e.awaitingBody ||
+		e.script != nil || len(e.Spawn) < 5 || e.Spawn[0] != pedZombie || e.Spawn[4] != 0 {
+		return false
+	}
+	owner := s.byID[e.Owner]
+	return owner != nil && owner.Ready && !owner.Paused && !owner.AFK && !owner.changing
+}
+
 func (s *server) onHit(p *player, payload []byte) {
 	if len(payload) != 13 || p.AFK || p.Paused || p.SpecTarget != 0 {
 		return
@@ -2003,7 +2062,7 @@ func (s *server) onHit(p *player, payload []byte) {
 	}
 	if e.isPlayer() {
 		// Server-authoritative spawn shield, dead/AFK immunity, and coop squad anti-FF.
-		if owner.Dead || owner.AFK || owner.Paused || owner.pauseHint != 0 || s.now < owner.SpawnShieldUntil {
+		if owner.extracted || s.waitingForRescue(owner) || owner.Dead || owner.AFK || owner.Paused || owner.pauseHint != 0 || s.now < owner.SpawnShieldUntil {
 			return
 		}
 		if attEnt != nil && !attEnt.isPlayer() && attEnt.Kind == kindPed &&
@@ -2036,6 +2095,18 @@ func (s *server) onHit(p *player, payload []byte) {
 		binary.LittleEndian.PutUint16(w.b[9:], dmgTenths)
 	}
 	w.u16(p.ID)
+	// A retransmitted melee contact can outlive the fight. Original
+	// receivers ignore the optional timestamp after the sender ID.
+	if e.isPlayer() && attEnt != nil && attEnt.Kind == kindPed && !attEnt.isPlayer() &&
+		len(attEnt.Spawn) >= 5 && attEnt.Spawn[0] == pedZombie && attEnt.Spawn[4] == 0 && payload[8] == 0 {
+		// Validate both actors at the last accepted simulation sample.
+		// The victim also checks the displayed distance before reacting.
+		if hp, _, ok := pedHealth(attEnt.State); !ok || hp == 0 || dist2(attEnt.X, attEnt.Y, e.X, e.Y) > 7*7 ||
+			!between(attEnt.Z, e.Z-4, e.Z+4) {
+			return
+		}
+		w.u32(uint32(s.now))
+	}
 	if !e.isPlayer() && (owner.AFK || owner.Paused) {
 		h := s.pausedHit(e, dmgTenths)
 		if h == nil {
@@ -2070,6 +2141,8 @@ const (
 	evEvacFailed = 17
 	evFlight     = 18 // in-flight position, velocity and remaining fuse
 	evImpact     = 19 // one final contact for an identified projectile
+	evRescueJoin = 21 // client knows the passenger ending, optional request to board
+	evFence      = 22 // level fence shattered by the driver, never a script handle
 	evGroundFire = 20 // active ground fire positions from one owner
 	evGate       = 15 // moving gate / script door: x, y, z, model(u16), home(f32x3), cur(f32x3)
 )
@@ -2079,6 +2152,9 @@ func (s *server) onEvent(p *player, payload []byte) {
 		return
 	}
 	switch payload[0] {
+	case evFence:
+		s.onFence(p, payload)
+		return
 	case evGate:
 		s.onGate(p, payload)
 		return
@@ -2096,6 +2172,9 @@ func (s *server) onEvent(p *player, payload []byte) {
 		}
 		return
 	case evDeath:
+		if p.extracted {
+			return
+		}
 		r := rbuf{b: payload[1:]}
 		killer, _ := r.u32()
 		weapon, _ := r.u8()
@@ -2188,12 +2267,21 @@ func (s *server) onEvent(p *player, payload []byte) {
 			s.sysAllL("Спасение сорвалось.", "Rescue failed.")
 		}
 		return
+	case evRescueJoin:
+		s.rescueJoin(p, payload[1:])
+		return
 	case evBoarding:
 		if !s.evacBoarding && s.now+3000 >= s.evacUntil && s.now < s.evacUntil+60000 {
 			if at, model, ok := s.boardingReport(p, payload[1:]); ok {
 				s.evacBoarding = true
 				s.evacPickup, s.evacModel = at, model
-				s.evacUntil = s.now + 30000
+				s.evacVehicle = s.rescueVehicle(p, at, model)
+				delay := int64(30000)
+				if s.evacTimeLeft > 0 {
+					delay = s.evacTimeLeft
+					s.evacTimeLeft = 0
+				}
+				s.evacUntil = s.now + delay
 				s.syncEvac()
 				s.sysAllL("Посадка началась! Транспорт отмечен на карте.", "Boarding! Find the rescue vehicle on your map.")
 			}
@@ -2209,25 +2297,7 @@ func (s *server) onEvent(p *player, payload []byte) {
 			dist2(p.X, p.Y, goal.x, goal.y) > 30*30 || !between(p.Z, goal.z-14, goal.z+14) {
 			return
 		}
-		// Everyone defending the extraction site shares the successful rescue.
-		for _, o := range s.players {
-			if o.Ready && !o.Dead && o.profileReady && o.Area == p.Area && (o == p || !o.AFK && dist2(o.X, o.Y, goal.x, goal.y) <= 50*50 && between(o.Z, goal.z-18, goal.z+18)) {
-				o.profile.Rescues++
-				o.profile.Achievements[3] = 1
-				o.queueProfile()
-				s.sysL(o, "Эвакуация засчитана отряду", "Squad extraction complete")
-			}
-		}
-		if s.accounts != nil && p.profileReady {
-			// Only the boarding player goes through SALVAT's world restart.
-			// Teammates keep playing with their current inventories.
-			p.extracted = true
-			w := wbuf{}
-			w.u32(p.profileVersion)
-			s.sendRel(p, msgProfile, w.b)
-		}
-		s.cancelEvac()
-		s.sysAllL(p.Nick+" спасся!", p.Nick+" escaped!")
+		s.finishRescue(p)
 		return
 	case evEvac:
 		if s.beaconsClosed() {
@@ -2274,7 +2344,11 @@ func (s *server) onEvent(p *player, payload []byte) {
 		s.evacActive, s.evacFrom, s.evacSite = true, p.ID, site
 		s.evacBoarding = false
 		s.evacCall++
-		s.evacModel = 0
+		if s.evacCall == 0 {
+			s.evacCall++
+		}
+		s.evacModel, s.evacVehicle, s.evacTimeLeft = 0, 0, 0
+		s.evacFlare = extractionPoint{x, y, z - 1}
 		s.evacPickup = pt
 		s.evacX, s.evacY, s.evacZ = pt.x, pt.y, pt.z
 		s.evacUntil = s.now + int64(ms)
@@ -2746,6 +2820,7 @@ func (s *server) tick() {
 	refresh := s.tickN%uint32(s.cfg.TickRate/4+1) == 0
 	if refresh {
 		s.tickGates()
+		s.tickFences()
 		s.updatePopulation()
 	}
 	for _, p := range s.players {

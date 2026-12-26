@@ -114,6 +114,7 @@ func (s *server) updatePopulation() {
 		// After host migration, let the existing crowd thin out before
 		// starting a full native 20-slot batch on the new host.
 		live := 0
+		defending := !wave && s.evacActive && s.evacFrom == p.ID
 		// A rotating arena includes rooftops, airborne actors and the
 		// street. A player can also be flung far above the actual fight.
 		cx, cy, radius := p.X, p.Y, float32(185)
@@ -162,6 +163,13 @@ func (s *server) updatePopulation() {
 					}
 				}
 			} else if e.inherited || e.script != nil || e.Owner != p.ID {
+				// The radio transfers the generator to the caller. Ambient
+				// zombies from the previous host may stay alive on another
+				// street. Only a group in the defence circle can stand in for
+				// the caller's first wave.
+				if defending && dist2(s.evacX, s.evacY, e.X, e.Y) > 50*50 {
+					continue
+				}
 				live++
 			}
 		}

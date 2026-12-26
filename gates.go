@@ -51,6 +51,7 @@ func (s *server) sendSpawnGates(p *player) {
 }
 
 func (s *server) refreshGates(p *player) {
+	p.fenceSeen = nil
 	if !p.sharedSeats {
 		return
 	}

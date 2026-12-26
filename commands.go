@@ -829,6 +829,11 @@ func spawnPayload(x, y, z, h float32, flags byte) []byte {
 }
 
 func (s *server) teleportPlayer(p *player, x, y, z float32, area byte) {
+	dz := z - p.Z
+	p.tpUntil = 0
+	if p.Ready && dist2(x, y, p.X, p.Y)+dz*dz > 50*50 {
+		p.tpUntil = s.now + 2500
+	}
 	p.X, p.Y, p.Z, p.Area = x, y, z, area
 	w := wbuf{}
 	w.f32(x)
