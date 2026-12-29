@@ -148,6 +148,30 @@ func TestRescueSeatAndEquipment(t *testing.T) {
 	}
 }
 
+func TestLastSecondSwimmerBelowPier(t *testing.T) {
+	s, a, b := testRescueBoat(t)
+	s.now = s.evacUntil - 810
+	b.X, b.Y, b.Z = -384, -1835.5, 12
+	req := rescueMessage(s.evacCall, 2, rescueGear(27, 419))
+	s.onEvent(b, req)
+	if b.rescueWaiting {
+		t.Fatal("auto-boarded from the deck")
+	}
+	b.Z = -0.5
+	if s.nearRescue(b, false) {
+		t.Fatal("ordinary extraction radius changed without a request")
+	}
+	s.now += 300
+	s.onEvent(b, req)
+	if !s.waitingForRescue(b) {
+		t.Fatal("missed the swimmer after a stale position")
+	}
+	s.onEvent(a, boardingEvent(evEscaped, s.evacCall, 473, -384, -1845, 0))
+	if !b.extracted || b.profile.Rescues != 1 {
+		t.Fatal("confirmed passenger left behind")
+	}
+}
+
 func TestRescueWalkUpAndTimeout(t *testing.T) {
 	s, _, b := testRescueBoat(t)
 	b.X, b.Y, b.Z = -385, -1844, -0.65

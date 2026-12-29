@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"net"
 	"os"
@@ -18,7 +19,7 @@ import (
 )
 
 const protoVersion = 4
-const serverVersion = "v1.1.3"
+const serverVersion = "v1.1.5"
 
 type modeDef struct {
 	Map string `json:"map"`
@@ -1194,6 +1195,13 @@ func (s *server) onNew(p *player, payload []byte) {
 				s.sendRel(o, msgNew, newPayload(e, s.now))
 			}
 		} else if s.wants(o, e, false) {
+			// A burst from the native generators can fill the stream between
+			// refreshes. Rank the batch before sending NEW instead of showing
+			// it for a frame and then immediately sending DEL.
+			if !e.isPlayer() && len(o.stream) >= streamCap(e.Kind) {
+				o.needRefresh = true
+				continue
+			}
 			o.stream[e.ID] = true
 			s.sendRel(o, msgNew, newPayload(e, s.now))
 		}
@@ -1657,7 +1665,7 @@ func (s *server) wants(p *player, e *entity, have bool) bool {
 	}
 	// The garage needs a live handle to the same body while another
 	// player drives it, even outside the ordinary stream radius.
-	if p.Car == e.ID || p.hasGarageCar(e) || (e.script != nil && e.script.home == p) {
+	if p.Car == e.ID || p.hasGarageCar(e) || (e.script != nil && e.script.home == p) || have && e.hasTwin(p) {
 		return true
 	}
 	if e.isPlayer() {
@@ -1699,6 +1707,25 @@ const (
 	maxStreamObj  = 60
 )
 
+func streamCap(kind byte) int {
+	switch kind {
+	case kindPed:
+		return maxStreamPeds
+	case kindVeh:
+		return maxStreamVehs
+	default:
+		return maxStreamObj
+	}
+}
+
+// A twin is already a native handle in this game. Evicting it cannot
+// free a pool slot: the client gives it back to its script and announces
+// it again. Keep the binding until that handle or its owner lets go.
+func (e *entity) hasTwin(p *player) bool {
+	_, ok := e.Twins[p.ID]
+	return ok
+}
+
 func (s *server) refreshStreams(p *player) {
 	vehOcc := make(map[uint32]bool, len(s.players))
 	for _, q := range s.players {
@@ -1713,7 +1740,7 @@ func (s *server) refreshStreams(p *player) {
 		if !s.wants(p, e, have) {
 			continue
 		}
-		if e.isPlayer() || p.hasGarageCar(e) || (e.script != nil && e.script.home == p) || (e.Kind == kindVeh && vehOcc[id]) || (e.Kind == kindPed && e.Car != 0 && vehOcc[e.Car]) {
+		if e.isPlayer() || have && e.hasTwin(p) || p.hasGarageCar(e) || (e.script != nil && e.script.home == p) || (e.Kind == kindVeh && vehOcc[id]) || (e.Kind == kindPed && e.Car != 0 && vehOcc[e.Car]) {
 			want[id] = true
 			continue
 		}
@@ -1725,6 +1752,19 @@ func (s *server) refreshStreams(p *player) {
 		default:
 			objCands = append(objCands, e)
 		}
+	}
+	// At a full pool, keep the current body until a replacement is
+	// clearly closer. Equal distances must not depend on map iteration.
+	rank := func(e *entity) float64 {
+		d := math.Sqrt(float64(dist2(p.X, p.Y, e.X, e.Y)))
+		if p.stream[e.ID] {
+			d -= 12
+		}
+		return d
+	}
+	nearer := func(a, b *entity) bool {
+		da, db := rank(a), rank(b)
+		return da < db || da == db && a.ID < b.ID
 	}
 	// Prioritize special infected & player squadmates, then nearest entities.
 	pedPrio := func(e *entity) int {
@@ -1742,7 +1782,7 @@ func (s *server) refreshStreams(p *player) {
 			if pi != pj {
 				return pi < pj
 			}
-			return dist2(p.X, p.Y, pedCands[i].X, pedCands[i].Y) < dist2(p.X, p.Y, pedCands[j].X, pedCands[j].Y)
+			return nearer(pedCands[i], pedCands[j])
 		})
 		pedCands = pedCands[:maxStreamPeds]
 	}
@@ -1751,7 +1791,7 @@ func (s *server) refreshStreams(p *player) {
 	}
 	if len(vehCands) > maxStreamVehs {
 		sort.Slice(vehCands, func(i, j int) bool {
-			return dist2(p.X, p.Y, vehCands[i].X, vehCands[i].Y) < dist2(p.X, p.Y, vehCands[j].X, vehCands[j].Y)
+			return nearer(vehCands[i], vehCands[j])
 		})
 		vehCands = vehCands[:maxStreamVehs]
 	}
@@ -1766,7 +1806,7 @@ func (s *server) refreshStreams(p *player) {
 			if carriedA != carriedB {
 				return carriedA
 			}
-			return dist2(p.X, p.Y, objCands[i].X, objCands[i].Y) < dist2(p.X, p.Y, objCands[j].X, objCands[j].Y)
+			return nearer(a, b)
 		})
 		objCands = objCands[:maxStreamObj]
 	}

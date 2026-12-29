@@ -181,6 +181,10 @@ func rescuePlayer(p *player) bool {
 }
 
 func (s *server) nearRescue(p *player, dock bool) bool {
+	return s.reachedTransport(p, dock, false)
+}
+
+func (s *server) reachedTransport(p *player, dock, swimmer bool) bool {
 	if !rescuePlayer(p) || p.Car != 0 && p.Car != s.evacVehicle {
 		return false
 	}
@@ -192,12 +196,22 @@ func (s *server) nearRescue(p *player, dock bool) bool {
 		// a metre for the last movement sample in transit.
 		return between(p.X, at.x-22.5, at.x+22.5) && between(p.Y, at.y-22.5, at.y+22.5) && between(p.Z, at.z-10.5, at.z+10.5)
 	}
-	if dist2(p.X, p.Y, at.x, at.y) <= 6*6 && between(p.Z, at.z-5, at.z+5) {
+	near := func(x, y, z float32) bool {
+		d := dist2(p.X, p.Y, x, y)
+		if d <= 6*6 && between(p.Z, z-5, z+5) {
+			return true
+		}
+		// Allow a little movement between the last swim sample and the
+		// explicit boarding request. Never expand passive victory credit.
+		return swimmer && (s.evacModel == 473 || s.evacModel == 15242 || s.evacModel == 15589) &&
+			d <= 11*11 && between(p.Z, z-3.5, z+1.5)
+	}
+	if near(at.x, at.y, at.z) {
 		return true
 	}
 	e := s.world.ents[s.evacVehicle]
 	return e != nil && e.Kind == kindVeh && e.Model == s.evacModel && e.Owner == s.evacFrom &&
-		dist2(e.X, e.Y, at.x, at.y) <= 12*12 && dist2(p.X, p.Y, e.X, e.Y) <= 6*6 && between(p.Z, e.Z-5, e.Z+5)
+		dist2(e.X, e.Y, at.x, at.y) <= 12*12 && near(e.X, e.Y, e.Z)
 }
 
 func (s *server) waitingForRescue(p *player) bool {
@@ -247,7 +261,7 @@ func (s *server) rescueJoin(p *player, b []byte) {
 		}
 		return
 	}
-	if b[4] == 0 || !s.evacBoarding || s.now > s.evacUntil || p.ID == s.evacFrom || s.waitingForRescue(p) || !s.nearRescue(p, b[4] == 1) {
+	if b[4] == 0 || !s.evacBoarding || s.now > s.evacUntil || p.ID == s.evacFrom || s.waitingForRescue(p) || !s.reachedTransport(p, b[4] == 1, b[4] == 2) {
 		return
 	}
 	if s.evacVehicle == 0 && s.byID[s.evacFrom] != nil {
